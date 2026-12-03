@@ -1,0 +1,461 @@
+<?php
+declare(strict_types=1);
+
+require_once dirname(__DIR__) . '/api.php';
+require_once dirname(__DIR__) . '/cron_sync_remind.php';
+
+$passed = 0;
+$failed = 0;
+
+function assertSameValue($expected, $actual, string $message): void
+{
+    if ($expected !== $actual) {
+        throw new RuntimeException(
+            $message . ' — expected: ' . json_encode($expected, JSON_UNESCAPED_UNICODE)
+            . ', got: ' . json_encode($actual, JSON_UNESCAPED_UNICODE)
+        );
+    }
+}
+
+function runTest(string $name, callable $fn): void
+{
+    global $passed, $failed;
+    try {
+        $fn();
+        $passed++;
+        echo "ok {$passed} - {$name}\n";
+    } catch (Throwable $e) {
+        $failed++;
+        echo "not ok - {$name}: {$e->getMessage()}\n";
+    }
+}
+
+function makeTestConfig(array $overrides = []): array
+{
+    return array_merge([
+        'root_dir' => dirname(__DIR__),
+        'db_path' => ':memory:',
+        'sepay_env' => 'production',
+        'sepay_base_url' => 'https://userapi.sepay.vn/v2',
+        'sepay_api_key' => 'test-secret-key',
+        'has_sepay_api_key' => true,
+        'default_bank_account_id' => '',
+        'auto_sync_on_reload' => true,
+        'auto_sync_cooldown_seconds' => 15,
+        'auto_sync_days' => 30,
+    ], $overrides);
+}
+
+// Test 1: Fail-closed when API key is missing
+runTest('SePay client fails closed when API key is missing', function (): void {
+    $client = new SepayClient(
+        'https://userapi.sepay.vn/v2',
+        '',
+        0,
+        1,
+        function (): array {
+            throw new RuntimeException('HTTP must not be invoked without API key');
+        }
+    );
+
+    $caught = null;
+    try {
+        $client->fetchTransactions();
+    } catch (SepayClientException $e) {
+        $caught = $e;
+    }
+
+    assertSameValue(true, $caught !== null, 'Expected SepayClientException');
+    assertSameValue('MISSING_API_KEY', $caught->getErrorCode(), 'Error code');
+    assertSameValue(503, $caught->getHttpStatus(), 'HTTP status');
+});
+
+// Test 2: Retry HTTP 429 respecting Retry-After
+runTest('SePay client retries HTTP 429 respecting Retry-After header', function (): void {
+    $calls = 0;
+    $sleeps = [];
+
+    $client = new SepayClient(
+        'https://userapi.sepay.vn/v2',
+        'dummy-key',
+        0,
+        2,
+        function (string $url) use (&$calls): array {
+            $calls++;
+            if ($calls === 1) {
+                return [
+                    'status' => 429,
+                    'headers' => ['Retry-After' => '2'],
+                    'body' => '{"error_code":"rate_limited"}',
+                ];
+            }
+            return [
+                'status' => 200,
+                'headers' => [],
+                'body' => json_encode([
+                    'status' => 'success',
+                    'data' => [
+                        [
+                            'id' => 'uuid-tx-1',
+                            'transaction_date' => '2026-12-03 09:15:00',
+                            'account_number' => '0123456789',
+                            'bank_account_id' => 'mb-uuid',
+                            'bank_brand_name' => 'MBBank',
+                            'transfer_type' => 'out',
+                            'amount_in' => 0,
+                            'amount_out' => 65000,
+                            'accumulated' => 1500000,
+                            'transaction_content' => 'CAFE SANG',
+                            'reference_number' => 'FT261203001',
+                        ],
+                    ],
+                    'meta' => ['has_more' => false, 'current_page' => 1, 'page_count' => 1],
+                ]),
+            ];
+        },
+        function (int $ms) use (&$sleeps): void {
+            $sleeps[] = $ms;
+        }
+    );
+
+    $res = $client->fetchTransactions();
+    assertSameValue(2, $calls, 'Total HTTP attempts');
+    assertSameValue([2000], $sleeps, 'Backoff sleep ms');
+    assertSameValue(1, count($res['transactions']), 'Transaction count');
+    assertSameValue(65000, $res['transactions'][0]['amount'], 'Amount integer VND');
+    assertSameValue('6789', $res['transactions'][0]['account_last4'], 'Masked last 4 digits');
+});
+
+// Test 3: Account masking & dropping holder name
+runTest('Bank account normalization masks number and drops holder name', function (): void {
+    $acc = SepayClient::normalizeBankAccount([
+        'id' => 'mb-uuid',
+        'account_holder_name' => 'NGUYEN VAN A',
+        'account_number' => '09001122331108',
+        'bank_short_name' => 'MBBank',
+        'accumulated' => 5000000,
+        'active' => 1,
+    ]);
+
+    assertSameValue('1108', $acc['account_last4'], 'Last 4 digits');
+    assertSameValue(false, array_key_exists('account_number', $acc), 'No raw account_number');
+    assertSameValue(false, array_key_exists('account_holder_name', $acc), 'No holder name');
+});
+
+// Test 4: Deduplication, preserving spending reason, and protecting SePay delete
+runTest('POST /sepay/sync deduplicates IDs and preserves user spending reasons', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig();
+
+    $client = new SepayClient(
+        'https://userapi.sepay.vn/v2',
+        'dummy-key',
+        0,
+        1,
+        function (string $url): array {
+            if (str_contains($url, '/bank-accounts')) {
+                return [
+                    'status' => 200,
+                    'headers' => [],
+                    'body' => json_encode([
+                        'status' => 'success',
+                        'data' => [
+                            [
+                                'id' => 'mb-uuid',
+                                'account_number' => '00001108',
+                                'bank_short_name' => 'MBBank',
+                                'label' => 'MB Chi tiêu cá nhân',
+                                'accumulated' => 2000000,
+                                'active' => 1,
+                            ],
+                        ],
+                        'meta' => ['has_more' => false],
+                    ]),
+                ];
+            }
+            return [
+                'status' => 200,
+                'headers' => [],
+                'body' => json_encode([
+                    'status' => 'success',
+                    'data' => [
+                        [
+                            'id' => 'sepay-uuid-100',
+                            'transaction_date' => '2026-12-03 11:00:00',
+                            'account_number' => '00001108',
+                            'bank_account_id' => 'mb-uuid',
+                            'bank_brand_name' => 'MBBank',
+                            'transfer_type' => 'out',
+                            'amount_in' => 0,
+                            'amount_out' => 120000,
+                            'accumulated' => 2000000,
+                            'transaction_content' => 'CK COM TRUA',
+                            'reference_number' => 'REF100',
+                        ],
+                    ],
+                    'meta' => ['has_more' => false],
+                ]),
+            ];
+        }
+    );
+
+    $sync1 = handleApiRequest('POST', '/sepay/sync', [], ['date_from' => '2026-12-01', 'date_to' => '2026-12-31'], $config, $db, $client, 1796276000);
+    assertSameValue(200, $sync1['status'], 'Sync 1 status');
+    assertSameValue(1, $sync1['data']['inserted'], 'Sync 1 inserted');
+
+    $list = handleApiRequest('GET', '/transactions', ['day' => '2026-12-03'], [], $config, $db, $client, 1796276000);
+    $txId = $list['data']['items'][0]['id'];
+
+    $patch = handleApiRequest('PATCH', "/transactions/{$txId}", [], [
+        'reason' => 'Ăn trưa văn phòng',
+        'category' => 'Ăn uống',
+        'amount' => 99999999,
+    ], $config, $db, $client, 1796276000);
+    assertSameValue('Ăn trưa văn phòng', $patch['data']['item']['reason'], 'Updated reason');
+    assertSameValue(120000, $patch['data']['item']['amount'], 'Bank amount immutable');
+
+    $sync2 = handleApiRequest('POST', '/sepay/sync', [], ['date_from' => '2026-12-01', 'date_to' => '2026-12-31'], $config, $db, $client, 1796276000);
+    assertSameValue(0, $sync2['data']['inserted'], 'Sync 2 deduped');
+    assertSameValue(1, $sync2['data']['skipped'], 'Sync 2 skipped');
+
+    $del = handleApiRequest('DELETE', "/transactions/{$txId}", [], [], $config, $db, $client, 1796276000);
+    assertSameValue(409, $del['status'], 'SePay record protected from deletion');
+});
+
+// Test 5: Auto-sync cooldown on rapid reloads + manual sync bypass
+runTest('Auto-sync respects reload cooldown while manual sync bypasses it', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig(['auto_sync_cooldown_seconds' => 15]);
+    $txCalls = 0;
+
+    $client = new SepayClient(
+        'https://userapi.sepay.vn/v2',
+        'dummy-key',
+        0,
+        1,
+        function (string $url) use (&$txCalls): array {
+            if (str_contains($url, '/transactions')) {
+                $txCalls++;
+            }
+            return [
+                'status' => 200,
+                'headers' => [],
+                'body' => json_encode(['status' => 'success', 'data' => [], 'meta' => ['has_more' => false]]),
+            ];
+        }
+    );
+
+    // First auto reload at t=1000 -> executes
+    $r1 = handleApiRequest('POST', '/sepay/sync', [], ['auto' => true], $config, $db, $client, 1000);
+    assertSameValue(false, $r1['data']['skipped_cooldown'], 'First auto-sync runs');
+    assertSameValue(1, $txCalls, 'Calls after first auto-sync');
+
+    // Rapid reload 5s later -> skipped by cooldown
+    $r2 = handleApiRequest('POST', '/sepay/sync', [], ['auto' => true], $config, $db, $client, 1005);
+    assertSameValue(true, $r2['data']['skipped_cooldown'], 'Rapid reload skipped by cooldown');
+    assertSameValue(10, $r2['data']['retry_in_seconds'], 'Remaining cooldown seconds');
+    assertSameValue(1, $txCalls, 'No upstream call during cooldown');
+
+    // Manual sync during cooldown -> bypasses cooldown
+    $r3 = handleApiRequest('POST', '/sepay/sync', [], ['auto' => false], $config, $db, $client, 1006);
+    assertSameValue(false, $r3['data']['skipped_cooldown'], 'Manual sync bypasses cooldown');
+    assertSameValue(2, $txCalls, 'Manual sync executed');
+
+    // Auto reload after cooldown (t=1020) -> executes again
+    $r4 = handleApiRequest('POST', '/sepay/sync', [], ['auto' => true], $config, $db, $client, 1020);
+    assertSameValue(false, $r4['data']['skipped_cooldown'], 'Auto-sync runs after cooldown');
+    assertSameValue(3, $txCalls, 'Auto-sync executed after cooldown');
+});
+
+// Test 6: Single-account lock mode + manual cash CRUD
+runTest('Single-account lock mode isolates MBBank while keeping manual expenses visible', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig(['default_bank_account_id' => 'mb-uuid']);
+    $capturedQuery = '';
+
+    $client = new SepayClient(
+        'https://userapi.sepay.vn/v2',
+        'dummy-key',
+        0,
+        1,
+        function (string $url) use (&$capturedQuery): array {
+            if (str_contains($url, '/bank-accounts')) {
+                return [
+                    'status' => 200,
+                    'headers' => [],
+                    'body' => json_encode([
+                        'status' => 'success',
+                        'data' => [
+                            ['id' => 'mb-uuid', 'account_number' => '00001108', 'bank_short_name' => 'MBBank', 'active' => 1],
+                            ['id' => 'tp-uuid', 'account_number' => '00005275', 'bank_short_name' => 'TPBank', 'active' => 1],
+                        ],
+                        'meta' => ['has_more' => false],
+                    ]),
+                ];
+            }
+            $capturedQuery = $url;
+            return [
+                'status' => 200,
+                'headers' => [],
+                'body' => json_encode(['status' => 'success', 'data' => [], 'meta' => ['has_more' => false]]),
+            ];
+        }
+    );
+
+    // Seed both accounts' transactions directly
+    $db->insertSepayTransactions([
+        [
+            'sepay_id' => 'mb-1',
+            'bank_account_id' => 'mb-uuid',
+            'bank_brand_name' => 'MBBank',
+            'account_last4' => '1108',
+            'transfer_type' => 'out',
+            'amount' => 50000,
+            'transaction_date' => '2026-12-03 09:00:00',
+            'tx_day' => '2026-12-03',
+            'transaction_content' => 'MB CAFE',
+        ],
+        [
+            'sepay_id' => 'tp-1',
+            'bank_account_id' => 'tp-uuid',
+            'bank_brand_name' => 'TPBank',
+            'account_last4' => '5275',
+            'transfer_type' => 'out',
+            'amount' => 888000,
+            'transaction_date' => '2026-12-03 08:00:00',
+            'tx_day' => '2026-12-03',
+            'transaction_content' => 'TP OTHER',
+        ],
+    ]);
+
+    // Refresh accounts -> only MBBank returned
+    $accRes = handleApiRequest('GET', '/sepay/accounts', ['refresh' => '1'], [], $config, $db, $client);
+    assertSameValue(1, count($accRes['data']['accounts']), 'Only locked account returned');
+    assertSameValue('mb-uuid', $accRes['data']['accounts'][0]['id'], 'Locked account ID');
+
+    // Sync request trying to pass tp-uuid still locks to mb-uuid
+    handleApiRequest('POST', '/sepay/sync', [], ['bank_account_id' => 'tp-uuid'], $config, $db, $client);
+    assertSameValue(true, str_contains($capturedQuery, 'bank_account_id=mb-uuid'), 'Sync URL forced to mb-uuid');
+
+    // Reject float amount on manual create
+    $bad = handleApiRequest('POST', '/transactions', [], [
+        'transfer_type' => 'out',
+        'amount' => 12.5,
+        'reason' => 'Float test',
+    ], $config, $db, $client);
+    assertSameValue(400, $bad['status'], 'Float amount rejected');
+
+    // Create manual cash expense
+    $manual = handleApiRequest('POST', '/transactions', [], [
+        'transfer_type' => 'out',
+        'amount' => 25000,
+        'transaction_date' => '2026-12-03 12:30:00',
+        'reason' => 'Gửi xe',
+        'category' => 'Di chuyển',
+    ], $config, $db, $client);
+    assertSameValue(201, $manual['status'], 'Manual expense created');
+
+    // Calendar totals = MBBank (50k) + manual (25k) = 75k (excludes TPBank 888k)
+    $cal = handleApiRequest('GET', '/calendar', ['month' => '2026-12'], [], $config, $db, $client);
+    assertSameValue(75000, $cal['data']['totals']['total_out'], 'Calendar excludes unlocked bank');
+});
+
+// Test 7: Cron sync sends instant push on new tx, repeats after 1 hour if forgotten, stops once annotated
+runTest('Cron sync notifies immediately on new tx, reminds every 1 hour, stops once classified', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig([
+        'default_bank_account_id' => 'mb-uuid',
+        'app_public_url' => 'https://knf.example.com',
+        'onesignal_app_id' => 'os-app-uuid',
+        'onesignal_rest_api_key' => 'os-secret-key',
+        'has_onesignal_config' => true,
+        'remind_interval_minutes' => 60,
+        'remind_quiet_start' => null,
+        'remind_quiet_end' => null,
+    ]);
+
+    $sentPushes = [];
+    $oneSignal = new OneSignalClient(
+        'os-app-uuid',
+        'os-secret-key',
+        'https://api.onesignal.com/notifications',
+        function (string $url, array $headers, string $body) use (&$sentPushes): array {
+            $sentPushes[] = json_decode($body, true);
+            return ['status' => 200, 'body' => '{"id":"notif-1"}'];
+        }
+    );
+
+    $sepayClient = new SepayClient(
+        'https://userapi.sepay.vn/v2',
+        'dummy-key',
+        0,
+        1,
+        function (): array {
+            return [
+                'status' => 200,
+                'headers' => [],
+                'body' => json_encode([
+                    'status' => 'success',
+                    'data' => [
+                        [
+                            'id' => 'mb-tx-new-1',
+                            'transaction_date' => '2026-12-03 14:00:00',
+                            'account_number' => '00001108',
+                            'bank_account_id' => 'mb-uuid',
+                            'bank_brand_name' => 'MBBank',
+                            'transfer_type' => 'out',
+                            'amount_in' => 0,
+                            'amount_out' => 45000,
+                            'accumulated' => 1000000,
+                            'transaction_content' => 'CAFE CHIEU',
+                            'reference_number' => 'FT99',
+                        ],
+                    ],
+                    'meta' => ['has_more' => false],
+                ]),
+            ];
+        }
+    );
+
+    $t0 = strtotime('2026-12-03 14:01:00');
+
+    // Run 1: New transaction arrives -> immediate push!
+    $r1 = runSyncAndRemind($config, $db, $sepayClient, $oneSignal, $t0);
+    assertSameValue('notified_new_tx', $r1['action'], 'Instant notification on new tx');
+    assertSameValue(true, $r1['notified'], 'Notified flag true');
+    assertSameValue(1, count($sentPushes), '1 push sent');
+    assertSameValue('https://knf.example.com/?filter=unannotated', $sentPushes[0]['url'], 'Deep link URL');
+
+    // Run 2: 30 minutes later, still forgotten -> waiting_interval (no spam)
+    $r2 = runSyncAndRemind($config, $db, $sepayClient, $oneSignal, $t0 + 1800);
+    assertSameValue('waiting_interval', $r2['action'], 'Waits before 60 min elapsed');
+    assertSameValue(1, count($sentPushes), 'Still 1 push');
+
+    // Run 3: 60 minutes later, still forgotten -> hourly reminder sent!
+    $r3 = runSyncAndRemind($config, $db, $sepayClient, $oneSignal, $t0 + 3600);
+    assertSameValue('notified_reminder', $r3['action'], 'Hourly reminder sent');
+    assertSameValue(2, count($sentPushes), '2 pushes total');
+
+    // User annotates the transaction reason
+    $txs = $db->listTransactions(['day' => '2026-12-03']);
+    $db->updateTransaction($txs[0]['id'], ['reason' => 'Cà phê chiều', 'category' => 'Ăn uống']);
+
+    // Run 4: Next cron run -> zero unannotated, no push!
+    $r4 = runSyncAndRemind($config, $db, $sepayClient, $oneSignal, $t0 + 7200);
+    assertSameValue('none_pending', $r4['action'], 'Stops notifying once classified');
+    assertSameValue(2, count($sentPushes), 'No extra push sent');
+});
+
+// Test 8: /notifications/test fails closed without OneSignal config
+runTest('POST /notifications/test fails closed without OneSignal credentials', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig(['onesignal_app_id' => '', 'onesignal_rest_api_key' => '', 'has_onesignal_config' => false]);
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', 'dummy-key');
+
+    $res = handleApiRequest('POST', '/notifications/test', [], [], $config, $db, $sepayClient);
+    assertSameValue(503, $res['status'], 'Fails closed with 503');
+    assertSameValue('MISSING_ONESIGNAL_CONFIG', $res['data']['code'], 'Error code');
+});
+
+echo "\nSummary: {$passed} passed, {$failed} failed\n";
+exit($failed > 0 ? 1 : 0);

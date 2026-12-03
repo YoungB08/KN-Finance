@@ -1,0 +1,14 @@
+# Server configuration
+PORT=3000
+DB_PATH=./data/kn-finance.sqlite
+
+# SePay API v2 configuration (server-side ONLY — never expose to browser)
+# Environment: production (default) | sandbox
+SEPAY_ENV=production
+
+# Create API Key at my.sepay.vn -> Cài đặt công ty -> API Keys
+# Copy this file to .env aand fill your own key locally. Never commit .env!
+SEPAY_API_KEY=7OO23DJI7BGGWLXISYPO98XDE0SARJQVIAAKMZHFHWBBCT3RTLGYICXQZTFSUYJZ
+
+# Optional: limit default sync to a specific bank account UUID (from /api/sepay/accounts)
+SEPAY_DEFAULT_BANK_ACCOUNT_ID=6b05bb91-eed4-11f1-8895-0afffe87053b

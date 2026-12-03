@@ -1,0 +1,494 @@
+<?php
+declare(strict_types=1);
+
+require_once __DIR__ . '/lib/config.php';
+require_once __DIR__ . '/lib/db.php';
+require_once __DIR__ . '/lib/sepay_client.php';
+require_once __DIR__ . '/lib/onesignal_client.php';
+
+/**
+ * Core API dispatcher — separated from SAPI output so automated CLI tests can call it directly.
+ *
+ * @param array<string, mixed> $config
+ * @param array<string, mixed> $query
+ * @param array<string, mixed> $body
+ * @return array{status: int, data: array<string, mixed>}
+ */
+function handleApiRequest(
+    string $method,
+    string $route,
+    array $query,
+    array $body,
+    array $config,
+    FinanceDb $db,
+    SepayClient $sepayClient,
+    ?int $nowTimestamp = null,
+    ?OneSignalClient $oneSignalClient = null
+): array {
+    $method = strtoupper($method);
+    $route = '/' . ltrim(trim($route), '/');
+    $route = rtrim($route, '/') ?: '/';
+    $nowTs = $nowTimestamp ?? time();
+    $lockedBankId = trim((string) ($config['default_bank_account_id'] ?? ''));
+
+    $monthRe = '/^\d{4}-(0[1-9]|1[0-2])$/';
+    $dayRe = '/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/';
+    $datetimeRe = '/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?$/';
+
+    $formatNow = static function () use ($nowTs): string {
+        return date('Y-m-d H:i:s', $nowTs);
+    };
+
+    $normalizeDateTime = static function ($input) use ($datetimeRe, $formatNow): ?string {
+        $raw = str_replace('T', ' ', trim((string) ($input ?? '')));
+        if ($raw === '') {
+            return $formatNow();
+        }
+        if (preg_match($datetimeRe, $raw) !== 1) {
+            return null;
+        }
+        if (strlen($raw) === 10) {
+            return $raw . ' 12:00:00';
+        }
+        if (strlen($raw) === 16) {
+            return $raw . ':00';
+        }
+        return $raw;
+    };
+
+    $normalizeSyncBound = static function ($input, string $bound) use ($datetimeRe): ?string {
+        $raw = str_replace('T', ' ', trim((string) ($input ?? '')));
+        if ($raw === '') {
+            return '';
+        }
+        if (preg_match($datetimeRe, $raw) !== 1) {
+            return null;
+        }
+        if (strlen($raw) === 10) {
+            return $bound === 'end' ? $raw . ' 23:59:59' : $raw . ' 00:00:00';
+        }
+        if (strlen($raw) === 16) {
+            return $raw . ':00';
+        }
+        return $raw;
+    };
+
+    $parsePositiveIntVnd = static function ($value): ?int {
+        if (is_int($value)) {
+            return $value > 0 ? $value : null;
+        }
+        if (is_float($value)) {
+            return null; // Reject floats explicitly
+        }
+        if (is_string($value)) {
+            $cleaned = preg_replace('/[.,\s₫đ]/u', '', $value);
+            if ($cleaned === null || preg_match('/^\d+$/', $cleaned) !== 1) {
+                return null;
+            }
+            $intVal = (int) $cleaned;
+            return $intVal > 0 ? $intVal : null;
+        }
+        return null;
+    };
+
+    $sanitizeCategory = static function ($value, string $transferType): string {
+        $clean = trim((string) ($value ?? ''));
+        if (in_array($clean, FinanceDb::ALLOWED_CATEGORIES, true)) {
+            return $clean;
+        }
+        return $transferType === 'in' ? 'Thu nhập' : 'Khác';
+    };
+
+    try {
+        // GET /health
+        if ($method === 'GET' && $route === '/health') {
+            $lastSync = $db->getSyncState('last_sync_at');
+            return [
+                'status' => 200,
+                'data' => [
+                    'status' => 'ok',
+                    'sepay_env' => $config['sepay_env'],
+                    'sepay_configured' => $config['has_sepay_api_key'],
+                    'default_bank_account_id' => $lockedBankId,
+                    'single_account_mode' => $lockedBankId !== '',
+                    'auto_sync_on_reload' => (bool) ($config['auto_sync_on_reload'] ?? true),
+                    'auto_sync_cooldown_seconds' => (int) ($config['auto_sync_cooldown_seconds'] ?? 3),
+                    'auto_sync_days' => (int) ($config['auto_sync_days'] ?? 30),
+                    'onesignal_app_id' => (string) ($config['onesignal_app_id'] ?? ''),
+                    'onesignal_configured' => !empty($config['has_onesignal_config']),
+                    'remind_interval_minutes' => (int) ($config['remind_interval_minutes'] ?? 60),
+                    'last_sync_at' => $lastSync['value'] ?? null,
+                    'categories' => FinanceDb::ALLOWED_CATEGORIES,
+                ],
+            ];
+        }
+
+        // GET /calendar
+        if ($method === 'GET' && $route === '/calendar') {
+            $month = trim((string) ($query['month'] ?? date('Y-m', $nowTs)));
+            if (preg_match($monthRe, $month) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Tham số month phải có định dạng YYYY-MM.']];
+            }
+            $bankAccountId = $lockedBankId !== '' ? $lockedBankId : trim((string) ($query['bank_account_id'] ?? ''));
+            $summary = $db->getMonthSummary($month, $bankAccountId, $lockedBankId !== '');
+            return ['status' => 200, 'data' => $summary];
+        }
+
+        // GET /transactions
+        if ($method === 'GET' && $route === '/transactions') {
+            $month = trim((string) ($query['month'] ?? ''));
+            $day = trim((string) ($query['day'] ?? ''));
+            $bankAccountId = $lockedBankId !== '' ? $lockedBankId : trim((string) ($query['bank_account_id'] ?? ''));
+            $transferType = trim((string) ($query['transfer_type'] ?? ''));
+            $unannotatedRaw = (string) ($query['unannotated'] ?? '');
+            $onlyUnannotated = $unannotatedRaw === '1' || strtolower($unannotatedRaw) === 'true';
+            $q = trim((string) ($query['q'] ?? ''));
+
+            if ($month !== '' && preg_match($monthRe, $month) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Tham số month phải có định dạng YYYY-MM.']];
+            }
+            if ($day !== '' && preg_match($dayRe, $day) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Tham số day phải có định dạng YYYY-MM-DD.']];
+            }
+            if ($transferType !== '' && $transferType !== 'in' && $transferType !== 'out') {
+                return ['status' => 400, 'data' => ['error' => 'Tham số transfer_type chỉ nhận "in" hoặc "out".']];
+            }
+
+            $items = $db->listTransactions([
+                'month' => $month,
+                'day' => $day,
+                'bankAccountId' => $bankAccountId,
+                'includeManual' => $lockedBankId !== '',
+                'transferType' => $transferType,
+                'onlyUnannotated' => $onlyUnannotated,
+                'q' => $q,
+            ]);
+
+            return ['status' => 200, 'data' => ['items' => $items, 'total' => count($items)]];
+        }
+
+        // POST /transactions
+        if ($method === 'POST' && $route === '/transactions') {
+            $transferType = strtolower(trim((string) ($body['transfer_type'] ?? '')));
+            if ($transferType !== 'in' && $transferType !== 'out') {
+                return ['status' => 400, 'data' => ['error' => 'Loại giao dịch phải là "in" (tiền vào) hoặc "out" (tiền ra).']];
+            }
+
+            $amount = $parsePositiveIntVnd($body['amount'] ?? null);
+            if ($amount === null) {
+                return ['status' => 400, 'data' => ['error' => 'Số tiền phải là số nguyên dương (VNĐ).']];
+            }
+
+            $reason = trim((string) ($body['reason'] ?? ''));
+            if ($reason === '' || mb_strlen($reason, 'UTF-8') > 240) {
+                return ['status' => 400, 'data' => ['error' => 'Vui lòng nhập lý do chi tiêu / nguồn thu (tối đa 240 ký tự).']];
+            }
+
+            $transactionDate = $normalizeDateTime($body['transaction_date'] ?? '');
+            if ($transactionDate === null) {
+                return ['status' => 400, 'data' => ['error' => 'Thời gian giao dịch không hợp lệ (YYYY-MM-DD HH:mm:ss).']];
+            }
+
+            $created = $db->createManualTransaction([
+                'transfer_type' => $transferType,
+                'amount' => $amount,
+                'transaction_date' => $transactionDate,
+                'reason' => $reason,
+                'category' => $sanitizeCategory($body['category'] ?? '', $transferType),
+                'note' => mb_substr(trim((string) ($body['note'] ?? '')), 0, 500, 'UTF-8'),
+                'transaction_content' => mb_substr(trim((string) ($body['transaction_content'] ?? '')), 0, 500, 'UTF-8'),
+                'bank_brand_name' => mb_substr(trim((string) ($body['bank_brand_name'] ?? 'Tiền mặt')) ?: 'Tiền mặt', 0, 40, 'UTF-8'),
+            ]);
+
+            return ['status' => 201, 'data' => ['item' => $created]];
+        }
+
+        // PATCH/PUT or DELETE /transactions/{id}
+        if (preg_match('#^/transactions/(\d+)$#', $route, $m) === 1) {
+            $id = (int) $m[1];
+            if ($id <= 0) {
+                return ['status' => 400, 'data' => ['error' => 'Mã giao dịch không hợp lệ.']];
+            }
+
+            if ($method === 'PATCH' || $method === 'PUT') {
+                $existing = $db->getTransactionById($id);
+                if ($existing === null) {
+                    return ['status' => 404, 'data' => ['error' => 'Không tìm thấy giao dịch.']];
+                }
+
+                $updates = [];
+                if (array_key_exists('reason', $body)) {
+                    $reason = trim((string) $body['reason']);
+                    if (mb_strlen($reason, 'UTF-8') > 240) {
+                        return ['status' => 400, 'data' => ['error' => 'Lý do chi tiêu tối đa 240 ký tự.']];
+                    }
+                    $updates['reason'] = $reason;
+                }
+
+                if (array_key_exists('category', $body)) {
+                    $updates['category'] = $sanitizeCategory($body['category'], (string) $existing['transfer_type']);
+                }
+
+                if (array_key_exists('note', $body)) {
+                    $updates['note'] = mb_substr(trim((string) $body['note']), 0, 500, 'UTF-8');
+                }
+
+                if ($existing['source'] === 'manual') {
+                    if (array_key_exists('transfer_type', $body)) {
+                        $nextType = strtolower(trim((string) $body['transfer_type']));
+                        if ($nextType !== 'in' && $nextType !== 'out') {
+                            return ['status' => 400, 'data' => ['error' => 'Loại giao dịch không hợp lệ.']];
+                        }
+                        $updates['transfer_type'] = $nextType;
+                    }
+                    if (array_key_exists('amount', $body)) {
+                        $amount = $parsePositiveIntVnd($body['amount']);
+                        if ($amount === null) {
+                            return ['status' => 400, 'data' => ['error' => 'Số tiền phải là số nguyên dương (VNĐ).']];
+                        }
+                        $updates['amount'] = $amount;
+                    }
+                    if (array_key_exists('transaction_date', $body)) {
+                        $dt = $normalizeDateTime($body['transaction_date']);
+                        if ($dt === null) {
+                            return ['status' => 400, 'data' => ['error' => 'Thời gian giao dịch không hợp lệ.']];
+                        }
+                        $updates['transaction_date'] = $dt;
+                    }
+                    if (array_key_exists('transaction_content', $body)) {
+                        $updates['transaction_content'] = mb_substr(trim((string) $body['transaction_content']), 0, 500, 'UTF-8');
+                    }
+                    if (array_key_exists('bank_brand_name', $body)) {
+                        $updates['bank_brand_name'] = mb_substr(trim((string) $body['bank_brand_name']) ?: 'Tiền mặt', 0, 40, 'UTF-8');
+                    }
+                }
+
+                $updated = $db->updateTransaction($id, $updates);
+                return ['status' => 200, 'data' => ['item' => $updated]];
+            }
+
+            if ($method === 'DELETE') {
+                $res = $db->deleteTransaction($id);
+                if ($res['reason'] === 'not_found') {
+                    return ['status' => 404, 'data' => ['error' => 'Không tìm thấy giao dịch.']];
+                }
+                if ($res['reason'] === 'sepay_protected') {
+                    return [
+                        'status' => 409,
+                        'data' => [
+                            'error' => 'Giao dịch đồng bộ từ ngân hàng (SePay) không thể xóa để giữ đối soát chính xác. Bạn chỉ có thể sửa lý do/danh mục.',
+                        ],
+                    ];
+                }
+                return ['status' => 200, 'data' => ['deleted' => true]];
+            }
+        }
+
+        // GET /sepay/accounts
+        if ($method === 'GET' && $route === '/sepay/accounts') {
+            $refreshRaw = (string) ($query['refresh'] ?? '');
+            $shouldRefresh = $refreshRaw === '1' || strtolower($refreshRaw) === 'true';
+            if ($shouldRefresh) {
+                $freshAccounts = $sepayClient->fetchBankAccounts();
+                $filtered = $lockedBankId !== ''
+                    ? array_values(array_filter($freshAccounts, static fn (array $a): bool => ($a['id'] ?? '') === $lockedBankId))
+                    : $freshAccounts;
+                $db->upsertBankAccounts($filtered);
+            }
+            $accounts = $db->listBankAccounts($lockedBankId);
+            return ['status' => 200, 'data' => ['accounts' => $accounts]];
+        }
+
+        // POST /sepay/sync
+        if ($method === 'POST' && $route === '/sepay/sync') {
+            $isAuto = !empty($body['auto']);
+            $cooldown = (int) ($config['auto_sync_cooldown_seconds'] ?? 3);
+
+            // Protect SePay 3 req/s rate limit when user reloads rapidly
+            if ($isAuto && $cooldown > 0) {
+                $lastAutoRow = $db->getSyncState('last_auto_sync_ts');
+                $lastAutoTs = $lastAutoRow !== null ? (int) $lastAutoRow['value'] : 0;
+                $elapsed = $nowTs - $lastAutoTs;
+                if ($lastAutoTs > 0 && $elapsed >= 0 && $elapsed < $cooldown) {
+                    $lastSyncAt = $db->getSyncState('last_sync_at');
+                    return [
+                        'status' => 200,
+                        'data' => [
+                            'skipped_cooldown' => true,
+                            'retry_in_seconds' => $cooldown - $elapsed,
+                            'synced_at' => $lastSyncAt['value'] ?? null,
+                            'fetched' => 0,
+                            'inserted' => 0,
+                            'skipped' => 0,
+                            'pages_fetched' => 0,
+                            'truncated' => false,
+                            'latest_tx_day' => null,
+                        ],
+                    ];
+                }
+            }
+
+            $dateFrom = $normalizeSyncBound($body['date_from'] ?? '', 'start');
+            $dateTo = $normalizeSyncBound($body['date_to'] ?? '', 'end');
+            if ($dateFrom === null || $dateTo === null) {
+                return ['status' => 400, 'data' => ['error' => 'Khoảng ngày đồng bộ không hợp lệ (YYYY-MM-DD).']];
+            }
+
+            $bankAccountId = $lockedBankId !== '' ? $lockedBankId : trim((string) ($body['bank_account_id'] ?? ''));
+            $transferType = strtolower(trim((string) ($body['transfer_type'] ?? '')));
+            if ($transferType !== '' && $transferType !== 'in' && $transferType !== 'out') {
+                return ['status' => 400, 'data' => ['error' => 'transfer_type phải là "in", "out" hoặc để trống.']];
+            }
+
+            $accountsCount = 0;
+            try {
+                $accounts = $sepayClient->fetchBankAccounts();
+                $filtered = $lockedBankId !== ''
+                    ? array_values(array_filter($accounts, static fn (array $a): bool => ($a['id'] ?? '') === $lockedBankId))
+                    : $accounts;
+                $db->upsertBankAccounts($filtered);
+                $accountsCount = count($filtered);
+            } catch (SepayClientException $accErr) {
+                if (in_array($accErr->getErrorCode(), ['MISSING_API_KEY', 'SEPAY_UNAUTHORIZED'], true)) {
+                    throw $accErr;
+                }
+            }
+
+            // On auto-sync reload without explicit dates, pull newest pages directly (avoids PC clock mismatch)
+            $result = $sepayClient->fetchTransactions([
+                'date_from' => $dateFrom,
+                'date_to' => $dateTo,
+                'bank_account_id' => $bankAccountId,
+                'transfer_type' => $transferType,
+                'max_pages' => $isAuto ? 3 : 15,
+            ]);
+
+            $insertRes = $db->insertSepayTransactions($result['transactions']);
+            $latestTxDay = null;
+            foreach ($result['transactions'] as $txRow) {
+                $dayVal = (string) ($txRow['tx_day'] ?? '');
+                if ($dayVal !== '' && ($latestTxDay === null || $dayVal > $latestTxDay)) {
+                    $latestTxDay = $dayVal;
+                }
+            }
+
+            $syncedAt = $formatNow();
+            $db->setSyncState('last_sync_at', $syncedAt);
+            if ($isAuto) {
+                $db->setSyncState('last_auto_sync_ts', (string) $nowTs);
+            }
+
+            return [
+                'status' => 200,
+                'data' => [
+                    'skipped_cooldown' => false,
+                    'auto' => $isAuto,
+                    'synced_at' => $syncedAt,
+                    'sepay_env' => $config['sepay_env'],
+                    'accounts_refreshed' => $accountsCount,
+                    'fetched' => count($result['transactions']),
+                    'inserted' => $insertRes['inserted'],
+                    'skipped' => $insertRes['skipped'],
+                    'pages_fetched' => $result['pages_fetched'],
+                    'truncated' => $result['truncated'],
+                    'latest_tx_day' => $latestTxDay,
+                ],
+            ];
+        }
+
+        // POST /notifications/test — send a test push to verify iPhone PWA notification setup
+        if ($method === 'POST' && $route === '/notifications/test') {
+            $osClient = $oneSignalClient ?? new OneSignalClient(
+                (string) ($config['onesignal_app_id'] ?? ''),
+                (string) ($config['onesignal_rest_api_key'] ?? '')
+            );
+            $unannotated = $db->countUnannotatedTransactions($lockedBankId, $lockedBankId !== '');
+            $appPublicUrl = trim((string) ($config['app_public_url'] ?? ''));
+            $targetUrl = $appPublicUrl !== '' ? $appPublicUrl . '/?filter=unannotated' : '';
+            $msg = $unannotated > 0
+                ? "Có {$unannotated} giao dịch chưa được phân loại. Chạm để ghi lý do!"
+                : 'Thông báo KN Finance đã kết nối thành công! Khi có giao dịch mới chưa phân loại, app sẽ nhắc bạn.';
+
+            $osClient->sendPush('KN Finance', $msg, $targetUrl);
+            return [
+                'status' => 200,
+                'data' => [
+                    'sent' => true,
+                    'unannotated' => $unannotated,
+                    'message' => $msg,
+                ],
+            ];
+        }
+
+        return ['status' => 404, 'data' => ['error' => 'API endpoint không tồn tại.']];
+    } catch (OneSignalException $e) {
+        return [
+            'status' => $e->getHttpStatus(),
+            'data' => [
+                'error' => $e->getMessage(),
+                'code' => $e->getErrorCode(),
+            ],
+        ];
+    } catch (SepayClientException $e) {
+        return [
+            'status' => $e->getHttpStatus(),
+            'data' => [
+                'error' => $e->getMessage(),
+                'code' => $e->getErrorCode(),
+                'retry_after' => $e->getRetryAfter(),
+            ],
+        ];
+    } catch (Throwable $e) {
+        // Never leak stack traces, DB paths, or secrets
+        error_log('[kn-finance-php] internal_error route=' . $route);
+        return [
+            'status' => 500,
+            'data' => [
+                'error' => 'Đã xảy ra lỗi nội bộ trên máy chủ. Vui lòng thử lại.',
+                'code' => 'INTERNAL_ERROR',
+            ],
+        ];
+    }
+}
+
+// Execute HTTP entrypoint only when invoked directly via web server (not included by CLI tests)
+if (PHP_SAPI !== 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
+    header('Content-Type: application/json; charset=utf-8');
+    header('X-Content-Type-Options: nosniff');
+    header('Cache-Control: no-store');
+
+    $config = loadAppConfig(__DIR__);
+    $db = new FinanceDb((string) $config['db_path']);
+    $sepayClient = new SepayClient(
+        (string) $config['sepay_base_url'],
+        (string) $config['sepay_api_key']
+    );
+
+    $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+    // Support method override for restricted shared-hosting firewalls if needed
+    if ($method === 'POST' && !empty($_SERVER['HTTP_X_HTTP_METHOD_OVERRIDE'])) {
+        $override = strtoupper(trim((string) $_SERVER['HTTP_X_HTTP_METHOD_OVERRIDE']));
+        if (in_array($override, ['PATCH', 'PUT', 'DELETE'], true)) {
+            $method = $override;
+        }
+    }
+
+    $route = (string) ($_GET['route'] ?? '');
+    if ($route === '') {
+        $pathInfo = (string) ($_SERVER['PATH_INFO'] ?? '');
+        $route = $pathInfo !== '' ? $pathInfo : '/';
+    }
+
+    $rawBody = file_get_contents('php://input');
+    $body = [];
+    if (is_string($rawBody) && trim($rawBody) !== '') {
+        $decoded = json_decode($rawBody, true);
+        if (is_array($decoded)) {
+            $body = $decoded;
+        }
+    }
+
+    $response = handleApiRequest($method, $route, $_GET, $body, $config, $db, $sepayClient);
+    http_response_code($response['status']);
+    echo json_encode($response['data'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+}
