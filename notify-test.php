@@ -27,7 +27,7 @@ header('Referrer-Policy: same-origin');
       href="https://fonts.googleapis.com/css2?family=Azeret+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="assets/styles.css" />
+    <link rel="stylesheet" href="assets/styles.css?v=<?php echo (int) @filemtime(__DIR__ . '/assets/styles.css'); ?>" />
 <?php if ($onesignalAppId !== ''): ?>
     <script>
       window.__knfOneSignalState = { instance: null, error: '', scriptFailed: false };
@@ -265,6 +265,6 @@ header('Referrer-Policy: same-origin');
     </div>
 
     <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
-    <script type="module" src="assets/notify-test.js"></script>
+    <script type="module" src="assets/notify-test.js?v=<?php echo (int) @filemtime(__DIR__ . '/assets/notify-test.js'); ?>"></script>
   </body>
 </html>

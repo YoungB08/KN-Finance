@@ -341,26 +341,31 @@ function handleApiRequest(
             }
 
             $accountsCount = 0;
-            try {
-                $accounts = $sepayClient->fetchBankAccounts();
-                $filtered = $lockedBankId !== ''
-                    ? array_values(array_filter($accounts, static fn (array $a): bool => ($a['id'] ?? '') === $lockedBankId))
-                    : $accounts;
-                $db->upsertBankAccounts($filtered);
-                $accountsCount = count($filtered);
-            } catch (SepayClientException $accErr) {
-                if (in_array($accErr->getErrorCode(), ['MISSING_API_KEY', 'SEPAY_UNAUTHORIZED'], true)) {
-                    throw $accErr;
+            // On fast auto-sync, only fetch bank accounts if not yet cached in DB (saves an extra round-trip)
+            $shouldRefreshAccounts = !$isAuto || count($db->listBankAccounts($lockedBankId)) === 0;
+            if ($shouldRefreshAccounts) {
+                try {
+                    $accounts = $sepayClient->fetchBankAccounts();
+                    $filtered = $lockedBankId !== ''
+                        ? array_values(array_filter($accounts, static fn (array $a): bool => ($a['id'] ?? '') === $lockedBankId))
+                        : $accounts;
+                    $db->upsertBankAccounts($filtered);
+                    $accountsCount = count($filtered);
+                } catch (SepayClientException $accErr) {
+                    if (in_array($accErr->getErrorCode(), ['MISSING_API_KEY', 'SEPAY_UNAUTHORIZED'], true)) {
+                        throw $accErr;
+                    }
                 }
             }
 
-            // On auto-sync reload without explicit dates, pull newest pages directly (avoids PC clock mismatch)
+            // On auto-sync without explicit dates, pull page 1 (newest 50 txs) in 1 single fast request
             $result = $sepayClient->fetchTransactions([
                 'date_from' => $dateFrom,
                 'date_to' => $dateTo,
                 'bank_account_id' => $bankAccountId,
                 'transfer_type' => $transferType,
-                'max_pages' => $isAuto ? 3 : 15,
+                'per_page' => $isAuto ? 50 : 100,
+                'max_pages' => $isAuto ? 1 : 15,
             ]);
 
             $insertRes = $db->insertSepayTransactions($result['transactions']);

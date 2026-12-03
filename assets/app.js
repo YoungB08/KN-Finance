@@ -727,17 +727,18 @@ async function loadMonthAndTransactions({ silent = false } = {}) {
 }
 
 /**
- * Automatically sync SePay API v2 on every page reload.
- * Pulls latest transactions directly from SePay (no local PC clock restriction)
- * and updates the calendar/ledger immediately when new transactions arrive.
+ * Automatically sync SePay API v2 (on reload, PWA resume from background, and periodic live refresh).
+ * Pulls newest 50 transactions in 1 fast request and updates calendar/ledger immediately.
  */
-async function triggerAutoSyncOnReload() {
+async function triggerAutoSync({ quietWhenUnchanged = false } = {}) {
   if (!state.health.sepay_configured || !state.health.auto_sync_on_reload || state.isSyncing) {
     return;
   }
 
   setSyncingUi(true, 'Đang đồng bộ...');
-  els.syncMetaSubtitle.textContent = 'Đang tự động đồng bộ biến động số dư từ SePay...';
+  if (!quietWhenUnchanged) {
+    els.syncMetaSubtitle.textContent = 'Đang tự động đồng bộ biến động số dư từ SePay...';
+  }
 
   try {
     const res = await apiRequest('/sepay/sync', {
@@ -757,9 +758,11 @@ async function triggerAutoSyncOnReload() {
       return;
     }
 
-    const accountsRes = await apiRequest('/sepay/accounts');
-    state.accounts = accountsRes.accounts || [];
-    populateBankSelects();
+    if (res.accounts_refreshed > 0) {
+      const accountsRes = await apiRequest('/sepay/accounts');
+      state.accounts = accountsRes.accounts || [];
+      populateBankSelects();
+    }
 
     // If current month is empty but SePay returned newer transactions in another month, jump there
     const currentMonthCount = state.calendarSummary?.totals?.total_count || 0;
@@ -780,15 +783,47 @@ async function triggerAutoSyncOnReload() {
     renderHealthStatus();
     if (res.inserted > 0) {
       showToast(`Đã tự đồng bộ SePay: +${res.inserted} giao dịch mới.`);
-    } else {
+    } else if (!quietWhenUnchanged) {
       showToast('Đã tự đồng bộ SePay (dữ liệu đã mới nhất).');
     }
   } catch (err) {
     renderHealthStatus();
-    showToast(`Tự đồng bộ SePay thất bại: ${err.message}`, 'error');
+    if (!quietWhenUnchanged) {
+      showToast(`Tự đồng bộ SePay thất bại: ${err.message}`, 'error');
+    }
   } finally {
     setSyncingUi(false);
   }
+}
+
+let liveSyncTimerId = null;
+
+function startLiveAutoSyncListeners() {
+  if (!state.health.sepay_configured || !state.health.auto_sync_on_reload) {
+    return;
+  }
+
+  // Trigger instant sync whenever user switches back to KNF PWA from MB Bank / lock screen
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      triggerAutoSync({ quietWhenUnchanged: true });
+    }
+  });
+
+  // Trigger sync when restored from Safari/Chrome bfcache
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) {
+      triggerAutoSync({ quietWhenUnchanged: true });
+    }
+  });
+
+  // Lightweight live poll every 15s ONLY while the app is actively open on screen
+  if (liveSyncTimerId) clearInterval(liveSyncTimerId);
+  liveSyncTimerId = setInterval(() => {
+    if (document.visibilityState === 'visible' && !state.isSyncing) {
+      triggerAutoSync({ quietWhenUnchanged: true });
+    }
+  }, 15_000);
 }
 
 function setTransferTypeToggle(type) {
@@ -1321,9 +1356,10 @@ async function init() {
     showGlobalError(err.message);
   }
 
-  // Render cached SQLite data immediately, then auto-sync SePay in background on reload
+  // Render cached SQLite data immediately, then auto-sync SePay + start live listeners
   await loadMonthAndTransactions();
-  triggerAutoSyncOnReload();
+  triggerAutoSync({ quietWhenUnchanged: false });
+  startLiveAutoSyncListeners();
 }
 
 init();
