@@ -111,6 +111,20 @@ final class FinanceDb
                 value TEXT NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
+
+            CREATE TABLE IF NOT EXISTS notification_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL DEFAULT 'custom',
+                title TEXT NOT NULL DEFAULT '',
+                message TEXT NOT NULL DEFAULT '',
+                target_url TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'sent',
+                provider_id TEXT NOT NULL DEFAULT '',
+                error_text TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_notif_created ON notification_logs (id DESC);
         ");
     }
 
@@ -571,6 +585,49 @@ final class FinanceDb
         $stmt->execute($params);
         $row = $stmt->fetch();
         return (int) ($row['cnt'] ?? 0);
+    }
+
+    /**
+     * @param array<string, mixed> $entry
+     */
+    public function logNotification(array $entry): int
+    {
+        $stmt = $this->pdo->prepare('
+            INSERT INTO notification_logs (kind, title, message, target_url, status, provider_id, error_text, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ');
+        $stmt->execute([
+            (string) ($entry['kind'] ?? 'custom'),
+            (string) ($entry['title'] ?? ''),
+            (string) ($entry['message'] ?? ''),
+            (string) ($entry['target_url'] ?? ''),
+            (string) ($entry['status'] ?? 'sent'),
+            (string) ($entry['provider_id'] ?? ''),
+            (string) ($entry['error_text'] ?? ''),
+            (string) ($entry['created_at'] ?? date('Y-m-d H:i:s')),
+        ]);
+        return (int) $this->pdo->lastInsertId();
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    public function listNotificationLogs(int $limit = 30): array
+    {
+        $safeLimit = min(max($limit, 1), 100);
+        $stmt = $this->pdo->prepare('
+            SELECT id, kind, title, message, target_url, status, provider_id, error_text, created_at
+            FROM notification_logs
+            ORDER BY id DESC
+            LIMIT ?
+        ');
+        $stmt->execute([$safeLimit]);
+        $rows = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $row['id'] = (int) $row['id'];
+            $rows[] = $row;
+        }
+        return $rows;
     }
 
     /**

@@ -396,6 +396,143 @@ function handleApiRequest(
             ];
         }
 
+        // GET /notifications/logs — status summary + recent sent notifications for notify-test.php
+        if ($method === 'GET' && $route === '/notifications/logs') {
+            $unannotated = $db->countUnannotatedTransactions($lockedBankId, $lockedBankId !== '');
+            $lastRemindRow = $db->getSyncState('last_remind_ts');
+            $lastRemindTs = $lastRemindRow !== null ? (int) $lastRemindRow['value'] : 0;
+            $lastSync = $db->getSyncState('last_sync_at');
+
+            return [
+                'status' => 200,
+                'data' => [
+                    'onesignal_configured' => !empty($config['has_onesignal_config']),
+                    'onesignal_app_id' => (string) ($config['onesignal_app_id'] ?? ''),
+                    'sepay_configured' => !empty($config['has_sepay_api_key']),
+                    'app_public_url' => (string) ($config['app_public_url'] ?? ''),
+                    'remind_interval_minutes' => (int) ($config['remind_interval_minutes'] ?? 60),
+                    'unannotated_count' => $unannotated,
+                    'last_sync_at' => $lastSync['value'] ?? null,
+                    'last_remind_at' => $lastRemindTs > 0 ? date('Y-m-d H:i:s', $lastRemindTs) : null,
+                    'logs' => $db->listNotificationLogs(30),
+                ],
+            ];
+        }
+
+        // POST /notifications/send — send custom or preset push notification + record audit log
+        if ($method === 'POST' && $route === '/notifications/send') {
+            $osClient = $oneSignalClient ?? new OneSignalClient(
+                (string) ($config['onesignal_app_id'] ?? ''),
+                (string) ($config['onesignal_rest_api_key'] ?? '')
+            );
+            $unannotated = $db->countUnannotatedTransactions($lockedBankId, $lockedBankId !== '');
+            $appPublicUrl = trim((string) ($config['app_public_url'] ?? ''));
+            $defaultUnannotatedUrl = $appPublicUrl !== '' ? $appPublicUrl . '/?filter=unannotated' : '';
+
+            $mode = strtolower(trim((string) ($body['mode'] ?? 'custom')));
+            $kind = 'custom';
+            $title = '';
+            $message = '';
+            $targetUrl = '';
+
+            if ($mode === 'preset') {
+                $preset = strtolower(trim((string) ($body['preset'] ?? '')));
+                $displayCount = max($unannotated, 1);
+
+                switch ($preset) {
+                    case 'new_tx':
+                        $kind = 'preset_new_tx';
+                        $title = 'KN Finance';
+                        $message = "Có {$displayCount} giao dịch chưa được phân loại (+1 giao dịch mới). Chạm để ghi lý do!";
+                        $targetUrl = $defaultUnannotatedUrl;
+                        break;
+
+                    case 'hourly_reminder':
+                        $kind = 'preset_hourly_reminder';
+                        $title = 'KN Finance — Nhắc phân loại';
+                        $message = "Có {$displayCount} giao dịch chưa được phân loại. Chạm để ghi lý do kẻo quên nhé!";
+                        $targetUrl = $defaultUnannotatedUrl;
+                        break;
+
+                    case 'income':
+                        $kind = 'preset_income';
+                        $title = 'KN Finance · +500.000 ₫';
+                        $message = 'Biến động tiền vào MBBank. Chạm để xem lịch dòng tiền và ghi chú nguồn thu!';
+                        $targetUrl = $appPublicUrl !== '' ? $appPublicUrl . '/' : '';
+                        break;
+
+                    case 'expense':
+                        $kind = 'preset_expense';
+                        $title = 'KN Finance · -85.000 ₫';
+                        $message = 'Bạn vừa chi 85.000 ₫ từ MBBank. Chạm để ghi lý do chi tiêu ngay!';
+                        $targetUrl = $defaultUnannotatedUrl;
+                        break;
+
+                    case 'connection_test':
+                        $kind = 'preset_connection_test';
+                        $title = 'KN Finance — Test kết nối';
+                        $message = 'Thông báo đẩy trên iPhone đã hoạt động ổn định!';
+                        $targetUrl = $appPublicUrl !== '' ? $appPublicUrl . '/' : '';
+                        break;
+
+                    default:
+                        return ['status' => 400, 'data' => ['error' => 'Mẫu thông báo (preset) không hợp lệ.']];
+                }
+            } else {
+                $kind = 'custom';
+                $title = trim((string) ($body['title'] ?? ''));
+                $message = trim((string) ($body['message'] ?? ''));
+                $targetUrl = trim((string) ($body['url'] ?? ''));
+
+                if ($title === '' || mb_strlen($title, 'UTF-8') > 120) {
+                    return ['status' => 400, 'data' => ['error' => 'Vui lòng nhập tiêu đề thông báo (1–120 ký tự).']];
+                }
+                if ($message === '' || mb_strlen($message, 'UTF-8') > 500) {
+                    return ['status' => 400, 'data' => ['error' => 'Vui lòng nhập nội dung thông báo (1–500 ký tự).']];
+                }
+                if ($targetUrl !== '' && preg_match('#^https?://#i', $targetUrl) !== 1) {
+                    return ['status' => 400, 'data' => ['error' => 'Đường dẫn mở khi bấm thông báo phải bắt đầu bằng http:// hoặc https:// (hoặc để trống).']];
+                }
+            }
+
+            try {
+                $res = $osClient->sendPush($title, $message, $targetUrl);
+                $providerId = (string) ($res['id'] ?? '');
+                $db->logNotification([
+                    'kind' => $kind,
+                    'title' => $title,
+                    'message' => $message,
+                    'target_url' => $targetUrl,
+                    'status' => 'sent',
+                    'provider_id' => $providerId,
+                    'created_at' => $formatNow(),
+                ]);
+
+                return [
+                    'status' => 200,
+                    'data' => [
+                        'sent' => true,
+                        'kind' => $kind,
+                        'title' => $title,
+                        'message' => $message,
+                        'target_url' => $targetUrl,
+                        'provider_id' => $providerId,
+                    ],
+                ];
+            } catch (OneSignalException $pushErr) {
+                $db->logNotification([
+                    'kind' => $kind,
+                    'title' => $title,
+                    'message' => $message,
+                    'target_url' => $targetUrl,
+                    'status' => 'failed',
+                    'error_text' => $pushErr->getMessage(),
+                    'created_at' => $formatNow(),
+                ]);
+                throw $pushErr;
+            }
+        }
+
         // POST /notifications/test — send a test push to verify iPhone PWA notification setup
         if ($method === 'POST' && $route === '/notifications/test') {
             $osClient = $oneSignalClient ?? new OneSignalClient(
@@ -409,7 +546,17 @@ function handleApiRequest(
                 ? "Có {$unannotated} giao dịch chưa được phân loại. Chạm để ghi lý do!"
                 : 'Thông báo KN Finance đã kết nối thành công! Khi có giao dịch mới chưa phân loại, app sẽ nhắc bạn.';
 
-            $osClient->sendPush('KN Finance', $msg, $targetUrl);
+            $res = $osClient->sendPush('KN Finance', $msg, $targetUrl);
+            $db->logNotification([
+                'kind' => 'quick_test',
+                'title' => 'KN Finance',
+                'message' => $msg,
+                'target_url' => $targetUrl,
+                'status' => 'sent',
+                'provider_id' => (string) ($res['id'] ?? ''),
+                'created_at' => $formatNow(),
+            ]);
+
             return [
                 'status' => 200,
                 'data' => [

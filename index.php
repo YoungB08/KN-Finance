@@ -486,7 +486,10 @@ header('Referrer-Policy: same-origin');
         <p id="syncFormError" class="form-error hidden" role="alert"></p>
 
         <div class="dialog-footer">
-          <button type="button" id="refreshAccountsBtn" class="btn-ghost btn-sm">Tải lại danh sách TK</button>
+          <div class="header-actions">
+            <button type="button" id="refreshAccountsBtn" class="btn-ghost btn-sm">Tải lại danh sách TK</button>
+            <a href="notify-test.php" class="btn-ghost btn-sm btn-link-reset">Trang Test TB →</a>
+          </div>
           <div class="dialog-footer-right">
             <button type="button" id="cancelSyncBtn" class="btn-ghost">Đóng</button>
             <button type="submit" id="runSyncBtn" class="btn-candy">Bắt đầu đồng bộ</button>

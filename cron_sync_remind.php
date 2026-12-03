@@ -81,8 +81,17 @@ function runSyncAndRemind(
     if ($inserted > 0) {
         $title = 'KN Finance';
         $message = "Có {$unannotated} giao dịch chưa được phân loại (+{$inserted} giao dịch mới). Chạm để ghi lý do!";
-        $oneSignal->sendPush($title, $message, $targetUrl);
+        $res = $oneSignal->sendPush($title, $message, $targetUrl);
         $db->setSyncState('last_remind_ts', (string) $nowTs);
+        $db->logNotification([
+            'kind' => 'cron_new_tx',
+            'title' => $title,
+            'message' => $message,
+            'target_url' => $targetUrl,
+            'status' => 'sent',
+            'provider_id' => (string) ($res['id'] ?? ''),
+            'created_at' => date('Y-m-d H:i:s', $nowTs),
+        ]);
 
         return [
             'action' => 'notified_new_tx',
@@ -115,8 +124,17 @@ function runSyncAndRemind(
     if ($lastRemindTs === 0 || ($nowTs - $lastRemindTs) >= $intervalSeconds) {
         $title = 'KN Finance — Nhắc phân loại';
         $message = "Có {$unannotated} giao dịch chưa được phân loại. Chạm để ghi lý do kẻo quên nhé!";
-        $oneSignal->sendPush($title, $message, $targetUrl);
+        $res = $oneSignal->sendPush($title, $message, $targetUrl);
         $db->setSyncState('last_remind_ts', (string) $nowTs);
+        $db->logNotification([
+            'kind' => 'cron_reminder',
+            'title' => $title,
+            'message' => $message,
+            'target_url' => $targetUrl,
+            'status' => 'sent',
+            'provider_id' => (string) ($res['id'] ?? ''),
+            'created_at' => date('Y-m-d H:i:s', $nowTs),
+        ]);
 
         return [
             'action' => 'notified_reminder',

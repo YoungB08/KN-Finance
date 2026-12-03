@@ -457,5 +457,62 @@ runTest('POST /notifications/test fails closed without OneSignal credentials', f
     assertSameValue('MISSING_ONESIGNAL_CONFIG', $res['data']['code'], 'Error code');
 });
 
+// Test 9: Custom & preset notifications send, validate URL, and write audit logs
+runTest('POST /notifications/send supports custom & all presets and records logs', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig([
+        'app_public_url' => 'https://knf.kntech.co',
+        'onesignal_app_id' => 'os-app-uuid',
+        'onesignal_rest_api_key' => 'os-secret-key',
+        'has_onesignal_config' => true,
+    ]);
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', 'dummy-key');
+
+    $sent = [];
+    $oneSignal = new OneSignalClient(
+        'os-app-uuid',
+        'os-secret-key',
+        'https://api.onesignal.com/notifications',
+        function (string $url, array $headers, string $body) use (&$sent): array {
+            $sent[] = json_decode($body, true);
+            return ['status' => 200, 'body' => '{"id":"notif-' . count($sent) . '"}'];
+        }
+    );
+
+    // Reject javascript: URL
+    $badUrl = handleApiRequest('POST', '/notifications/send', [], [
+        'mode' => 'custom',
+        'title' => 'Test',
+        'message' => 'Hello',
+        'url' => 'javascript:alert(1)',
+    ], $config, $db, $sepayClient, null, $oneSignal);
+    assertSameValue(400, $badUrl['status'], 'Reject unsafe URL scheme');
+
+    // Send custom notification
+    $custom = handleApiRequest('POST', '/notifications/send', [], [
+        'mode' => 'custom',
+        'title' => 'Tự nhập KNF',
+        'message' => 'Nhớ ghi lý do chi tiêu tối nay!',
+        'url' => 'https://knf.kntech.co/?filter=unannotated',
+    ], $config, $db, $sepayClient, null, $oneSignal);
+    assertSameValue(200, $custom['status'], 'Custom send ok');
+    assertSameValue('notif-1', $custom['data']['provider_id'], 'Provider id returned');
+
+    // Send preset notification
+    $preset = handleApiRequest('POST', '/notifications/send', [], [
+        'mode' => 'preset',
+        'preset' => 'hourly_reminder',
+    ], $config, $db, $sepayClient, null, $oneSignal);
+    assertSameValue(200, $preset['status'], 'Preset send ok');
+    assertSameValue('preset_hourly_reminder', $preset['data']['kind'], 'Preset kind');
+
+    // Verify logs endpoint returns both entries
+    $logsRes = handleApiRequest('GET', '/notifications/logs', [], [], $config, $db, $sepayClient, null, $oneSignal);
+    assertSameValue(200, $logsRes['status'], 'Logs status');
+    assertSameValue(2, count($logsRes['data']['logs']), '2 notification logs stored');
+    assertSameValue('preset_hourly_reminder', $logsRes['data']['logs'][0]['kind'], 'Latest log first');
+    assertSameValue('custom', $logsRes['data']['logs'][1]['kind'], 'Previous custom log');
+});
+
 echo "\nSummary: {$passed} passed, {$failed} failed\n";
 exit($failed > 0 ? 1 : 0);
