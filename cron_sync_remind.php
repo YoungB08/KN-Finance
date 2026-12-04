@@ -39,6 +39,7 @@ function runSyncAndRemind(
     // 1. Sync latest transactions from SePay API v2
     $inserted = 0;
     $fetched = 0;
+    $insertedRows = [];
     if (!empty($config['has_sepay_api_key'])) {
         $result = $sepayClient->fetchTransactions([
             'bank_account_id' => $lockedBankId,
@@ -47,19 +48,20 @@ function runSyncAndRemind(
         $fetched = count($result['transactions']);
         $insertRes = $db->insertSepayTransactions($result['transactions']);
         $inserted = $insertRes['inserted'];
+        $insertedRows = $insertRes['inserted_rows'];
         $db->setSyncState('last_sync_at', date('Y-m-d H:i:s', $nowTs));
     }
 
     // 2. Count transactions still missing spending reason / classification
     $unannotated = $db->countUnannotatedTransactions($lockedBankId, $lockedBankId !== '');
 
-    if ($unannotated === 0) {
+    if ($inserted === 0 && $unannotated === 0) {
         $db->setSyncState('last_remind_ts', '0');
         return [
             'action' => 'none_pending',
             'notified' => false,
             'fetched' => $fetched,
-            'inserted' => $inserted,
+            'inserted' => 0,
             'unannotated' => 0,
         ];
     }
@@ -77,21 +79,35 @@ function runSyncAndRemind(
     $appPublicUrl = trim((string) ($config['app_public_url'] ?? ''));
     $targetUrl = $appPublicUrl !== '' ? $appPublicUrl . '/?filter=unannotated' : '';
 
-    // 3A. Immediate push when new transaction(s) just arrived
+    // 3A. Immediate push whenever new transaction(s) arrive
     if ($inserted > 0) {
-        $title = 'KN Finance';
-        $message = "Có {$unannotated} giao dịch chưa được phân loại (+{$inserted} giao dịch mới). Chạm để ghi lý do!";
-        $res = $oneSignal->sendPush($title, $message, $targetUrl);
-        $db->setSyncState('last_remind_ts', (string) $nowTs);
-        $db->logNotification([
-            'kind' => 'cron_new_tx',
-            'title' => $title,
-            'message' => $message,
-            'target_url' => $targetUrl,
-            'status' => 'sent',
-            'provider_id' => (string) ($res['id'] ?? ''),
-            'created_at' => date('Y-m-d H:i:s', $nowTs),
-        ]);
+        $payload = OneSignalClient::buildNewTxNotification($insertedRows, $unannotated);
+        $title = $payload['title'];
+        $message = $payload['message'];
+        try {
+            $res = $oneSignal->sendPush($title, $message, $targetUrl);
+            $db->setSyncState('last_remind_ts', (string) $nowTs);
+            $db->logNotification([
+                'kind' => 'cron_new_tx',
+                'title' => $title,
+                'message' => $message,
+                'target_url' => $targetUrl,
+                'status' => 'sent',
+                'provider_id' => (string) ($res['id'] ?? ''),
+                'created_at' => date('Y-m-d H:i:s', $nowTs),
+            ]);
+        } catch (OneSignalException $pushErr) {
+            $db->logNotification([
+                'kind' => 'cron_new_tx',
+                'title' => $title,
+                'message' => $message,
+                'target_url' => $targetUrl,
+                'status' => 'failed',
+                'error_text' => $pushErr->getMessage(),
+                'created_at' => date('Y-m-d H:i:s', $nowTs),
+            ]);
+            throw $pushErr;
+        }
 
         return [
             'action' => 'notified_new_tx',
@@ -124,17 +140,30 @@ function runSyncAndRemind(
     if ($lastRemindTs === 0 || ($nowTs - $lastRemindTs) >= $intervalSeconds) {
         $title = 'KN Finance — Nhắc phân loại';
         $message = "Có {$unannotated} giao dịch chưa được phân loại. Chạm để ghi lý do kẻo quên nhé!";
-        $res = $oneSignal->sendPush($title, $message, $targetUrl);
-        $db->setSyncState('last_remind_ts', (string) $nowTs);
-        $db->logNotification([
-            'kind' => 'cron_reminder',
-            'title' => $title,
-            'message' => $message,
-            'target_url' => $targetUrl,
-            'status' => 'sent',
-            'provider_id' => (string) ($res['id'] ?? ''),
-            'created_at' => date('Y-m-d H:i:s', $nowTs),
-        ]);
+        try {
+            $res = $oneSignal->sendPush($title, $message, $targetUrl);
+            $db->setSyncState('last_remind_ts', (string) $nowTs);
+            $db->logNotification([
+                'kind' => 'cron_reminder',
+                'title' => $title,
+                'message' => $message,
+                'target_url' => $targetUrl,
+                'status' => 'sent',
+                'provider_id' => (string) ($res['id'] ?? ''),
+                'created_at' => date('Y-m-d H:i:s', $nowTs),
+            ]);
+        } catch (OneSignalException $pushErr) {
+            $db->logNotification([
+                'kind' => 'cron_reminder',
+                'title' => $title,
+                'message' => $message,
+                'target_url' => $targetUrl,
+                'status' => 'failed',
+                'error_text' => $pushErr->getMessage(),
+                'created_at' => date('Y-m-d H:i:s', $nowTs),
+            ]);
+            throw $pushErr;
+        }
 
         return [
             'action' => 'notified_reminder',
@@ -157,7 +186,7 @@ function runSyncAndRemind(
 }
 
 // Run only when invoked directly from CLI (e.g. cPanel Cron Job)
-if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
+if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === realpath(__FILE__)) {
     if (PHP_SAPI !== 'cli') {
         http_response_code(403);
         header('Content-Type: text/plain; charset=utf-8');

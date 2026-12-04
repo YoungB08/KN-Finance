@@ -383,6 +383,44 @@ function handleApiRequest(
                 $db->setSyncState('last_auto_sync_ts', (string) $nowTs);
             }
 
+            $notified = false;
+            if ($insertRes['inserted'] > 0) {
+                $osClient = $oneSignalClient ?? new OneSignalClient(
+                    (string) ($config['onesignal_app_id'] ?? ''),
+                    (string) ($config['onesignal_rest_api_key'] ?? '')
+                );
+                if ($osClient->isConfigured()) {
+                    $unannotated = $db->countUnannotatedTransactions($lockedBankId, $lockedBankId !== '');
+                    $appPublicUrl = trim((string) ($config['app_public_url'] ?? ''));
+                    $targetUrl = $appPublicUrl !== '' ? $appPublicUrl . '/?filter=unannotated' : '';
+                    $payload = OneSignalClient::buildNewTxNotification($insertRes['inserted_rows'], $unannotated);
+                    try {
+                        $pushRes = $osClient->sendPush($payload['title'], $payload['message'], $targetUrl);
+                        $notified = true;
+                        $db->setSyncState('last_remind_ts', (string) $nowTs);
+                        $db->logNotification([
+                            'kind' => 'sync_new_tx',
+                            'title' => $payload['title'],
+                            'message' => $payload['message'],
+                            'target_url' => $targetUrl,
+                            'status' => 'sent',
+                            'provider_id' => (string) ($pushRes['id'] ?? ''),
+                            'created_at' => $syncedAt,
+                        ]);
+                    } catch (OneSignalException $pushErr) {
+                        $db->logNotification([
+                            'kind' => 'sync_new_tx',
+                            'title' => $payload['title'],
+                            'message' => $payload['message'],
+                            'target_url' => $targetUrl,
+                            'status' => 'failed',
+                            'error_text' => $pushErr->getMessage(),
+                            'created_at' => $syncedAt,
+                        ]);
+                    }
+                }
+            }
+
             return [
                 'status' => 200,
                 'data' => [
@@ -397,6 +435,7 @@ function handleApiRequest(
                     'pages_fetched' => $result['pages_fetched'],
                     'truncated' => $result['truncated'],
                     'latest_tx_day' => $latestTxDay,
+                    'notified' => $notified,
                 ],
             ];
         }
@@ -637,11 +676,53 @@ function handleApiRequest(
                 'debt_date' => $debtDate,
             ]);
 
+            $notifSent = false;
+            $notifError = null;
+            if ($created !== null) {
+                $osClient = $oneSignalClient ?? new OneSignalClient(
+                    (string) ($config['onesignal_app_id'] ?? ''),
+                    (string) ($config['onesignal_rest_api_key'] ?? '')
+                );
+                if ($osClient->isConfigured()) {
+                    $appPublicUrl = trim((string) ($config['app_public_url'] ?? ''));
+                    $targetUrl = $appPublicUrl !== '' ? $appPublicUrl . '/debts.php' : '';
+                    $payload = OneSignalClient::buildDebtCreatedNotification($created);
+                    try {
+                        $pushRes = $osClient->sendPush($payload['title'], $payload['message'], $targetUrl);
+                        $notifSent = true;
+                        $db->logNotification([
+                            'kind' => 'debt_created',
+                            'title' => $payload['title'],
+                            'message' => $payload['message'],
+                            'target_url' => $targetUrl,
+                            'status' => 'sent',
+                            'provider_id' => (string) ($pushRes['id'] ?? ''),
+                            'created_at' => $formatNow(),
+                        ]);
+                    } catch (OneSignalException $pushErr) {
+                        $notifError = $pushErr->getMessage();
+                        $db->logNotification([
+                            'kind' => 'debt_created',
+                            'title' => $payload['title'],
+                            'message' => $payload['message'],
+                            'target_url' => $targetUrl,
+                            'status' => 'failed',
+                            'error_text' => $notifError,
+                            'created_at' => $formatNow(),
+                        ]);
+                    }
+                }
+            }
+
             return [
                 'status' => 201,
                 'data' => [
                     'item' => $created,
                     'summary' => $db->getDebtSummary(),
+                    'notification' => [
+                        'sent' => $notifSent,
+                        'error' => $notifError,
+                    ],
                 ],
             ];
         }

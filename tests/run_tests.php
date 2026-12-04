@@ -616,5 +616,136 @@ runTest('Debts API supports two-way debts, partial payments, quick settle, and r
     assertSameValue(0, count($db->listTransactions()), 'Transactions table untouched by debts');
 });
 
+// Test 11: Manual debt creation sends OneSignal push and handles push failures gracefully
+runTest('POST /debts sends OneSignal push notification and logs audit entry', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig([
+        'app_public_url' => 'https://knf.example.com',
+        'onesignal_app_id' => 'os-app-uuid',
+        'onesignal_rest_api_key' => 'os-secret-key',
+        'has_onesignal_config' => true,
+    ]);
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', 'dummy-key');
+
+    $sent = [];
+    $oneSignal = new OneSignalClient(
+        'os-app-uuid',
+        'os-secret-key',
+        'https://api.onesignal.com/notifications',
+        function (string $url, array $headers, string $body) use (&$sent): array {
+            $sent[] = json_decode($body, true);
+            return ['status' => 200, 'body' => '{"id":"debt-notif-1"}'];
+        }
+    );
+
+    $res = handleApiRequest('POST', '/debts', [], [
+        'direction' => 'receivable',
+        'person_name' => 'Hải Nam',
+        'amount' => 350000,
+        'reason' => 'Ứng tiền vé xem phim',
+    ], $config, $db, $sepayClient, null, $oneSignal);
+
+    assertSameValue(201, $res['status'], 'Debt created');
+    assertSameValue(true, $res['data']['notification']['sent'], 'Debt push sent');
+    assertSameValue(1, count($sent), '1 push sent');
+    assertSameValue('https://knf.example.com/debts.php', $sent[0]['url'], 'Deep link to debts.php');
+    assertSameValue(true, str_contains($sent[0]['contents']['vi'], 'Hải Nam nợ bạn 350.000 ₫'), 'Push content includes person and amount');
+
+    $logs = $db->listNotificationLogs(5);
+    assertSameValue('debt_created', $logs[0]['kind'], 'Logged kind debt_created');
+    assertSameValue('sent', $logs[0]['status'], 'Logged status sent');
+
+    // If OneSignal returns 500, debt is still created and failure is logged
+    $failingOs = new OneSignalClient(
+        'os-app-uuid',
+        'os-secret-key',
+        'https://api.onesignal.com/notifications',
+        fn (): array => ['status' => 500, 'body' => 'upstream error']
+    );
+    $res2 = handleApiRequest('POST', '/debts', [], [
+        'direction' => 'payable',
+        'person_name' => 'Tuấn',
+        'amount' => 120000,
+    ], $config, $db, $sepayClient, null, $failingOs);
+
+    assertSameValue(201, $res2['status'], 'Debt still created when push fails');
+    assertSameValue(false, $res2['data']['notification']['sent'], 'Notification marked not sent');
+    $logs2 = $db->listNotificationLogs(5);
+    assertSameValue('failed', $logs2[0]['status'], 'Failed push logged');
+});
+
+// Test 12: POST /sepay/sync pushes immediately on new tx and avoids duplicate pushes
+runTest('POST /sepay/sync sends OneSignal push when new transactions are inserted', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig([
+        'app_public_url' => 'https://knf.example.com',
+        'onesignal_app_id' => 'os-app-uuid',
+        'onesignal_rest_api_key' => 'os-secret-key',
+        'has_onesignal_config' => true,
+        'auto_sync_cooldown_seconds' => 0,
+    ]);
+
+    $sent = [];
+    $oneSignal = new OneSignalClient(
+        'os-app-uuid',
+        'os-secret-key',
+        'https://api.onesignal.com/notifications',
+        function (string $url, array $headers, string $body) use (&$sent): array {
+            $sent[] = json_decode($body, true);
+            return ['status' => 200, 'body' => '{"id":"sync-notif-1"}'];
+        }
+    );
+
+    $sepayClient = new SepayClient(
+        'https://userapi.sepay.vn/v2',
+        'dummy-key',
+        0,
+        1,
+        function (string $url): array {
+            if (str_contains($url, '/bank-accounts')) {
+                return ['status' => 200, 'headers' => [], 'body' => '{"status":"success","data":[]}'];
+            }
+            return [
+                'status' => 200,
+                'headers' => [],
+                'body' => json_encode([
+                    'status' => 'success',
+                    'data' => [
+                        [
+                            'id' => 'sync-tx-100',
+                            'transaction_date' => '2026-12-04 14:20:00',
+                            'account_number' => '00001108',
+                            'bank_account_id' => 'mb-uuid',
+                            'bank_brand_name' => 'MBBank',
+                            'transfer_type' => 'out',
+                            'amount_in' => 0,
+                            'amount_out' => 95000,
+                            'accumulated' => 2000000,
+                            'transaction_content' => 'GRABFOOD TRUA',
+                            'reference_number' => 'FT100',
+                        ],
+                    ],
+                    'meta' => ['has_more' => false],
+                ]),
+            ];
+        }
+    );
+
+    // First sync inserts 1 new tx -> sends 1 push
+    $r1 = handleApiRequest('POST', '/sepay/sync', [], ['auto' => true], $config, $db, $sepayClient, null, $oneSignal);
+    assertSameValue(200, $r1['status'], 'Sync 1 ok');
+    assertSameValue(1, $r1['data']['inserted'], '1 inserted');
+    assertSameValue(true, $r1['data']['notified'], 'Notified true');
+    assertSameValue(1, count($sent), '1 push sent');
+    assertSameValue('KN Finance · -95.000 ₫', $sent[0]['headings']['vi'], 'Push title has amount');
+
+    // Second sync finds only duplicate -> no push
+    $r2 = handleApiRequest('POST', '/sepay/sync', [], ['auto' => true], $config, $db, $sepayClient, null, $oneSignal);
+    assertSameValue(200, $r2['status'], 'Sync 2 ok');
+    assertSameValue(0, $r2['data']['inserted'], '0 inserted on repeat');
+    assertSameValue(false, $r2['data']['notified'], 'No duplicate push');
+    assertSameValue(1, count($sent), 'Still 1 push total');
+});
+
 echo "\nSummary: {$passed} passed, {$failed} failed\n";
 exit($failed > 0 ? 1 : 0);

@@ -181,6 +181,8 @@ function kindLabel(kind) {
     quick_test: 'TEST NHANH',
     cron_new_tx: 'CRON GD MỚI',
     cron_reminder: 'CRON NHẮC 1H',
+    sync_new_tx: 'ĐỒNG BỘ GD MỚI',
+    debt_created: 'GHI NỢ MỚI',
   };
   return map[kind] || String(kind || 'PUSH').toUpperCase();
 }

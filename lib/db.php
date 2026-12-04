@@ -257,7 +257,7 @@ final class FinanceDb
      * Atomic deduplicated insert via UNIQUE(sepay_id) + INSERT OR IGNORE.
      *
      * @param array<int, array<string, mixed>> $rows
-     * @return array{inserted: int, skipped: int}
+     * @return array{inserted: int, skipped: int, inserted_rows: array<int, array<string, mixed>>}
      */
     public function insertSepayTransactions(array $rows): array
     {
@@ -271,6 +271,7 @@ final class FinanceDb
 
         $inserted = 0;
         $skipped = 0;
+        $insertedRows = [];
 
         $this->pdo->beginTransaction();
         try {
@@ -297,6 +298,7 @@ final class FinanceDb
                 ]);
                 if ($stmt->rowCount() > 0) {
                     $inserted += 1;
+                    $insertedRows[] = $row;
                 } else {
                     $skipped += 1;
                 }
@@ -309,7 +311,7 @@ final class FinanceDb
             throw $e;
         }
 
-        return ['inserted' => $inserted, 'skipped' => $skipped];
+        return ['inserted' => $inserted, 'skipped' => $skipped, 'inserted_rows' => $insertedRows];
     }
 
     /**
