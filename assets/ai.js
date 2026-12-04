@@ -3,7 +3,7 @@ const state = {
   year: now.getFullYear(),
   month: now.getMonth() + 1,
   configured: false,
-  model: 'gpt-6',
+  model: 'claude-sonnet-5-5',
   messages: [],
   isAnalyzing: false,
   isChatting: false,
@@ -204,7 +204,7 @@ async function loadStatus() {
     });
 
     state.configured = Boolean(data.configured);
-    state.model = data.model || 'gpt-6';
+    state.model = data.model || 'claude-sonnet-5-5';
 
     if (state.configured) {
       els.modelBadge.textContent = `${state.model} · SẴN SÀNG`;

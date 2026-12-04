@@ -924,7 +924,7 @@ function handleApiRequest(
                 'status' => 200,
                 'data' => [
                     'configured' => !empty($config['has_ai_config']),
-                    'model' => (string) ($config['ai_model'] ?? 'gpt-6'),
+                    'model' => (string) ($config['ai_model'] ?? 'claude-sonnet-5-5'),
                     'month' => $month,
                     'totals' => $summary['totals'],
                     'categories' => $summary['categories'],
@@ -943,7 +943,7 @@ function handleApiRequest(
             $ai = $aiClient ?? new AiClient(
                 (string) ($config['ai_api_url'] ?? 'https://modelapi.vn/v1/chat/completions'),
                 (string) ($config['ai_api_key'] ?? ''),
-                (string) ($config['ai_model'] ?? 'gpt-6')
+                (string) ($config['ai_model'] ?? 'claude-sonnet-5-5')
             );
 
             $bankAccountId = $lockedBankId !== '' ? $lockedBankId : trim((string) ($body['bank_account_id'] ?? ''));
@@ -1038,7 +1038,7 @@ function handleApiRequest(
             $ai = $aiClient ?? new AiClient(
                 (string) ($config['ai_api_url'] ?? 'https://modelapi.vn/v1/chat/completions'),
                 (string) ($config['ai_api_key'] ?? ''),
-                (string) ($config['ai_model'] ?? 'gpt-6')
+                (string) ($config['ai_model'] ?? 'claude-sonnet-5-5')
             );
 
             $bankAccountId = $lockedBankId !== '' ? $lockedBankId : trim((string) ($body['bank_account_id'] ?? ''));

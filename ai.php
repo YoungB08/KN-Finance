@@ -71,7 +71,7 @@ header('Referrer-Policy: same-origin');
       <section id="aiConfigNotice" class="config-notice hidden" role="status">
         <strong>Chưa cấu hình AI_API_KEY trong file .env trên server</strong>
         <p>
-          Hãy thêm <code>AI_API_URL</code>, <code>AI_API_KEY</code> và <code>AI_MODEL=gpt-6</code> vào file <code>.env</code> trên cPanel để bật phân tích và chat AI.
+          Hãy thêm <code>AI_API_URL</code>, <code>AI_API_KEY</code> và <code>AI_MODEL=claude-sonnet-5-5</code> vào file <code>.env</code> trên cPanel để bật phân tích và chat AI.
         </p>
       </section>
 
