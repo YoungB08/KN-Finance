@@ -42,12 +42,12 @@ final class AiClient
     public function __construct(
         string $apiUrl,
         string $apiKey,
-        string $model = 'gpt-4o',
+        string $model = 'gpt-6',
         ?callable $httpTransport = null
     ) {
         $this->apiUrl = trim($apiUrl) !== '' ? trim($apiUrl) : 'https://modelapi.vn/v1/chat/completions';
         $this->apiKey = trim($apiKey);
-        $this->model = trim($model) !== '' ? trim($model) : 'gpt-4o';
+        $this->model = trim($model) !== '' ? trim($model) : 'gpt-6';
         $this->httpTransport = $httpTransport;
     }
 
