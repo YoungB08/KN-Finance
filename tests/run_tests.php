@@ -747,5 +747,104 @@ runTest('POST /sepay/sync sends OneSignal push when new transactions are inserte
     assertSameValue(1, count($sent), 'Still 1 push total');
 });
 
+// Test 13: AI advisor endpoints fail closed without key, anonymize context, and support analyze + chat
+runTest('AI endpoints fail closed without key and support analyze & chat with anonymized context', function (): void {
+    $db = new FinanceDb(':memory:');
+    $configNoKey = makeTestConfig([
+        'ai_api_url' => 'https://modelapi.vn/v1/chat/completions',
+        'ai_api_key' => '',
+        'ai_model' => 'kimi-k3',
+        'has_ai_config' => false,
+    ]);
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', 'dummy-key');
+
+    // Fail closed when AI_API_KEY is missing
+    $missing = handleApiRequest('POST', '/ai/analyze', [], ['month' => '2026-12'], $configNoKey, $db, $sepayClient);
+    assertSameValue(503, $missing['status'], 'Missing AI key returns 503');
+    assertSameValue('MISSING_AI_CONFIG', $missing['data']['code'], 'Error code MISSING_AI_CONFIG');
+
+    // Seed a transaction & an open debt
+    $db->insertSepayTransactions([[
+        'sepay_id' => 'ai-tx-1',
+        'bank_account_id' => 'mb-uuid',
+        'bank_brand_name' => 'MBBank',
+        'account_last4' => '1108',
+        'transfer_type' => 'out',
+        'amount' => 150000,
+        'accumulated' => 5000000,
+        'transaction_date' => '2026-12-04 12:00:00',
+        'tx_day' => '2026-12-04',
+        'transaction_content' => 'SECRET_ACC_99998888',
+        'reference_number' => 'REF_SECRET_777',
+        'payment_code' => '',
+        'reason' => 'Ăn trưa nhóm',
+        'category' => 'Ăn uống',
+        'note' => '',
+    ]]);
+    $db->createDebt([
+        'direction' => 'payable',
+        'person_name' => 'Quốc Bảo',
+        'amount' => 500000,
+        'reason' => 'Mượn đóng tiền nhà',
+        'note' => '',
+        'debt_date' => '2026-12-02 10:00:00',
+    ]);
+
+    $capturedPayloads = [];
+    $aiClient = new AiClient(
+        'https://modelapi.vn/v1/chat/completions',
+        'test-ai-key',
+        'kimi-k3',
+        function (string $url, array $headers, string $body) use (&$capturedPayloads): array {
+            $capturedPayloads[] = json_decode($body, true);
+            return [
+                'status' => 200,
+                'body' => json_encode([
+                    'model' => 'kimi-k3',
+                    'choices' => [
+                        ['message' => ['role' => 'assistant', 'content' => '**Đánh giá:** Chi tiêu hợp lý, nên tiết kiệm thêm 20%.']],
+                    ],
+                ]),
+            ];
+        }
+    );
+
+    $configWithKey = makeTestConfig([
+        'ai_api_url' => 'https://modelapi.vn/v1/chat/completions',
+        'ai_api_key' => 'test-ai-key',
+        'ai_model' => 'kimi-k3',
+        'has_ai_config' => true,
+    ]);
+
+    // GET /ai/status
+    $st = handleApiRequest('GET', '/ai/status', ['month' => '2026-12'], [], $configWithKey, $db, $sepayClient, null, null, $aiClient);
+    assertSameValue(200, $st['status'], 'AI status ok');
+    assertSameValue(true, $st['data']['configured'], 'AI configured true');
+    assertSameValue(150000, $st['data']['totals']['total_out'], 'Month total out in status');
+
+    // POST /ai/analyze
+    $an = handleApiRequest('POST', '/ai/analyze', [], ['month' => '2026-12'], $configWithKey, $db, $sepayClient, null, null, $aiClient);
+    assertSameValue(200, $an['status'], 'AI analyze ok');
+    assertSameValue('kimi-k3', $an['data']['model'], 'Model returned');
+    assertSameValue(true, str_contains($an['data']['analysis'], 'tiết kiệm'), 'Analysis content returned');
+
+    // Verify account/reference secrets were NOT leaked into prompt
+    $sentUserPrompt = $capturedPayloads[0]['messages'][1]['content'];
+    assertSameValue(false, str_contains($sentUserPrompt, 'SECRET_ACC_99998888'), 'Raw bank content not leaked');
+    assertSameValue(false, str_contains($sentUserPrompt, 'REF_SECRET_777'), 'Reference number not leaked');
+    assertSameValue(true, str_contains($sentUserPrompt, 'Ăn trưa nhóm'), 'Spending reason included');
+    assertSameValue(true, str_contains($sentUserPrompt, 'Quốc Bảo'), 'Open debt included');
+
+    // POST /ai/chat
+    $chat = handleApiRequest('POST', '/ai/chat', [], [
+        'month' => '2026-12',
+        'messages' => [
+            ['role' => 'user', 'content' => 'Tháng này nên tiết kiệm thế nào?'],
+        ],
+    ], $configWithKey, $db, $sepayClient, null, null, $aiClient);
+    assertSameValue(200, $chat['status'], 'AI chat ok');
+    assertSameValue(true, str_contains($chat['data']['reply'], 'Đánh giá'), 'Chat reply returned');
+});
+
 echo "\nSummary: {$passed} passed, {$failed} failed\n";
 exit($failed > 0 ? 1 : 0);

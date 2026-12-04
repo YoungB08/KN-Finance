@@ -111,6 +111,10 @@ function loadAppConfig(?string $baseDir = null, ?array $overrideEnv = null): arr
     $onesignalAppId = $get('ONESIGNAL_APP_ID', '');
     $onesignalRestKey = $get('ONESIGNAL_REST_API_KEY', '');
 
+    $aiApiUrl = $get('AI_API_URL', 'https://modelapi.vn/v1/chat/completions');
+    $aiApiKey = $get('AI_API_KEY', '');
+    $aiModel = $get('AI_MODEL', 'kimi-k3');
+
     $remindMinutes = (int) $get('REMIND_INTERVAL_MINUTES', '60');
     if ($remindMinutes < 1) {
         $remindMinutes = 60;
@@ -136,6 +140,10 @@ function loadAppConfig(?string $baseDir = null, ?array $overrideEnv = null): arr
         'onesignal_app_id' => $onesignalAppId,
         'onesignal_rest_api_key' => $onesignalRestKey,
         'has_onesignal_config' => $onesignalAppId !== '' && $onesignalRestKey !== '',
+        'ai_api_url' => $aiApiUrl,
+        'ai_api_key' => $aiApiKey,
+        'ai_model' => $aiModel,
+        'has_ai_config' => $aiApiKey !== '',
         'remind_interval_minutes' => $remindMinutes,
         'remind_quiet_start' => $quietStart,
         'remind_quiet_end' => $quietEnd,

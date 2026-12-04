@@ -121,6 +121,14 @@ header('Referrer-Policy: same-origin');
               <span>Sổ nợ</span>
             </a>
 
+            <a href="ai.php" class="btn-glass btn-link-reset" title="Mở Trợ lý AI tư vấn tài chính">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                <path d="M19 3v4M21 5h-4" />
+              </svg>
+              <span>Trợ lý AI</span>
+            </a>
+
             <button type="button" id="openAddBtn" class="btn-candy">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 5v14M5 12h14" />

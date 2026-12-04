@@ -5,6 +5,7 @@ require_once __DIR__ . '/lib/config.php';
 require_once __DIR__ . '/lib/db.php';
 require_once __DIR__ . '/lib/sepay_client.php';
 require_once __DIR__ . '/lib/onesignal_client.php';
+require_once __DIR__ . '/lib/ai_client.php';
 
 /**
  * Core API dispatcher — separated from SAPI output so automated CLI tests can call it directly.
@@ -23,7 +24,8 @@ function handleApiRequest(
     FinanceDb $db,
     SepayClient $sepayClient,
     ?int $nowTimestamp = null,
-    ?OneSignalClient $oneSignalClient = null
+    ?OneSignalClient $oneSignalClient = null,
+    ?AiClient $aiClient = null
 ): array {
     $method = strtoupper($method);
     $route = '/' . ltrim(trim($route), '/');
@@ -908,7 +910,198 @@ function handleApiRequest(
             }
         }
 
+        // GET /ai/status — AI configuration & financial snapshot for the selected month
+        if ($method === 'GET' && $route === '/ai/status') {
+            $month = trim((string) ($query['month'] ?? date('Y-m', $nowTs)));
+            if (preg_match($monthRe, $month) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Tham số month phải có định dạng YYYY-MM.']];
+            }
+            $bankAccountId = $lockedBankId !== '' ? $lockedBankId : trim((string) ($query['bank_account_id'] ?? ''));
+            $summary = $db->getMonthSummary($month, $bankAccountId, $lockedBankId !== '');
+            $debtSummary = $db->getDebtSummary();
+
+            return [
+                'status' => 200,
+                'data' => [
+                    'configured' => !empty($config['has_ai_config']),
+                    'model' => (string) ($config['ai_model'] ?? 'kimi-k3'),
+                    'month' => $month,
+                    'totals' => $summary['totals'],
+                    'categories' => $summary['categories'],
+                    'debt_summary' => $debtSummary,
+                ],
+            ];
+        }
+
+        // POST /ai/analyze — Generate structured spending & savings analysis for a month
+        if ($method === 'POST' && $route === '/ai/analyze') {
+            $month = trim((string) ($body['month'] ?? date('Y-m', $nowTs)));
+            if (preg_match($monthRe, $month) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Tham số month phải có định dạng YYYY-MM.']];
+            }
+
+            $ai = $aiClient ?? new AiClient(
+                (string) ($config['ai_api_url'] ?? 'https://modelapi.vn/v1/chat/completions'),
+                (string) ($config['ai_api_key'] ?? ''),
+                (string) ($config['ai_model'] ?? 'kimi-k3')
+            );
+
+            $bankAccountId = $lockedBankId !== '' ? $lockedBankId : trim((string) ($body['bank_account_id'] ?? ''));
+            $monthSummary = $db->getMonthSummary($month, $bankAccountId, $lockedBankId !== '');
+
+            $prevTs = strtotime($month . '-01 -1 month');
+            $prevMonth = $prevTs !== false ? date('Y-m', $prevTs) : '';
+            $prevSummary = $prevMonth !== ''
+                ? $db->getMonthSummary($prevMonth, $bankAccountId, $lockedBankId !== '')
+                : [];
+
+            $recentTxs = $db->listTransactions([
+                'month' => $month,
+                'bankAccountId' => $bankAccountId,
+                'includeManual' => $lockedBankId !== '',
+                'limit' => 50,
+            ]);
+            $debtData = $db->listDebts(['status' => 'open', 'limit' => 20]);
+
+            $context = AiClient::buildFinancialContext(
+                $month,
+                $monthSummary,
+                $prevSummary,
+                $recentTxs,
+                $debtData['summary'],
+                $debtData['items']
+            );
+
+            $systemPrompt = implode("\n", [
+                'Bạn là Trợ lý Tài chính cá nhân thông minh trong ứng dụng KN Finance.',
+                'Hãy phân tích dữ liệu chi tiêu, thu nhập và sổ nợ thực tế của người dùng bằng tiếng Việt ngắn gọn, dễ hiểu, thực tế và mang tính hành động cao.',
+                'Quy tắc bắt buộc:',
+                '- Chỉ sử dụng số liệu có trong dữ liệu cung cấp, không tự bịa con số.',
+                '- Trình bày rõ ràng thành 4 mục ngắn gọn bằng gạch đầu dòng:',
+                '  1. Đánh giá dòng tiền tháng (tỷ lệ chi/thu, so sánh tháng trước nếu có).',
+                '  2. Điểm nóng chi tiêu (top danh mục tốn tiền nhất & khoản đáng chú ý).',
+                '  3. Cân đối Sổ nợ (phải thu vs phải trả so với dòng tiền hiện tại).',
+                '  4. 3 hành động tiết kiệm cụ thể cho phần còn lại của tháng (có con số VNĐ gợi ý).',
+                '- Không dùng bảng markdown phức tạp; ưu tiên gạch đầu dòng ngắn gọn.',
+            ]);
+
+            $aiRes = $ai->chat([
+                ['role' => 'system', 'content' => $systemPrompt],
+                ['role' => 'user', 'content' => "Hãy phân tích tình hình tài chính tháng {$month} của tôi dựa trên dữ liệu sau:\n\n{$context}"],
+            ], 0.4, 1400);
+
+            return [
+                'status' => 200,
+                'data' => [
+                    'month' => $month,
+                    'model' => $aiRes['model'],
+                    'analysis' => $aiRes['content'],
+                    'totals' => $monthSummary['totals'],
+                    'debt_summary' => $debtData['summary'],
+                    'generated_at' => $formatNow(),
+                ],
+            ];
+        }
+
+        // POST /ai/chat — Conversational financial advisor grounded in real month + debt data
+        if ($method === 'POST' && $route === '/ai/chat') {
+            $month = trim((string) ($body['month'] ?? date('Y-m', $nowTs)));
+            if (preg_match($monthRe, $month) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Tham số month phải có định dạng YYYY-MM.']];
+            }
+
+            $rawMessages = $body['messages'] ?? null;
+            if (!is_array($rawMessages) || count($rawMessages) === 0) {
+                return ['status' => 400, 'data' => ['error' => 'Vui lòng nhập nội dung câu hỏi cho trợ lý AI.']];
+            }
+
+            // Sanitize & cap conversation history (last 10 turns)
+            $cleanMessages = [];
+            foreach (array_slice($rawMessages, -10) as $msg) {
+                if (!is_array($msg)) {
+                    continue;
+                }
+                $role = strtolower(trim((string) ($msg['role'] ?? '')));
+                $content = trim((string) ($msg['content'] ?? ''));
+                if (($role === 'user' || $role === 'assistant') && $content !== '') {
+                    $cleanMessages[] = [
+                        'role' => $role,
+                        'content' => mb_substr($content, 0, 1500, 'UTF-8'),
+                    ];
+                }
+            }
+
+            if (count($cleanMessages) === 0 || $cleanMessages[count($cleanMessages) - 1]['role'] !== 'user') {
+                return ['status' => 400, 'data' => ['error' => 'Tin nhắn cuối cùng phải là câu hỏi của bạn.']];
+            }
+
+            $ai = $aiClient ?? new AiClient(
+                (string) ($config['ai_api_url'] ?? 'https://modelapi.vn/v1/chat/completions'),
+                (string) ($config['ai_api_key'] ?? ''),
+                (string) ($config['ai_model'] ?? 'kimi-k3')
+            );
+
+            $bankAccountId = $lockedBankId !== '' ? $lockedBankId : trim((string) ($body['bank_account_id'] ?? ''));
+            $monthSummary = $db->getMonthSummary($month, $bankAccountId, $lockedBankId !== '');
+
+            $prevTs = strtotime($month . '-01 -1 month');
+            $prevMonth = $prevTs !== false ? date('Y-m', $prevTs) : '';
+            $prevSummary = $prevMonth !== ''
+                ? $db->getMonthSummary($prevMonth, $bankAccountId, $lockedBankId !== '')
+                : [];
+
+            $recentTxs = $db->listTransactions([
+                'month' => $month,
+                'bankAccountId' => $bankAccountId,
+                'includeManual' => $lockedBankId !== '',
+                'limit' => 50,
+            ]);
+            $debtData = $db->listDebts(['status' => 'open', 'limit' => 20]);
+
+            $context = AiClient::buildFinancialContext(
+                $month,
+                $monthSummary,
+                $prevSummary,
+                $recentTxs,
+                $debtData['summary'],
+                $debtData['items']
+            );
+
+            $systemPrompt = implode("\n", [
+                'Bạn là Trợ lý Tài chính cá nhân trong ứng dụng KN Finance.',
+                'Trả lời bằng tiếng Việt thân thiện, súc tích, đi thẳng vào vấn đề, bám sát dữ liệu thực tế bên dưới.',
+                'Không bịa số liệu; nếu thiếu thông tin (ví dụ giao dịch chưa gắn lý do), hãy nhắc người dùng.',
+                '',
+                $context,
+            ]);
+
+            $payloadMessages = array_merge(
+                [['role' => 'system', 'content' => $systemPrompt]],
+                $cleanMessages
+            );
+
+            $aiRes = $ai->chat($payloadMessages, 0.5, 1200);
+
+            return [
+                'status' => 200,
+                'data' => [
+                    'month' => $month,
+                    'model' => $aiRes['model'],
+                    'reply' => $aiRes['content'],
+                    'replied_at' => $formatNow(),
+                ],
+            ];
+        }
+
         return ['status' => 404, 'data' => ['error' => 'API endpoint không tồn tại.']];
+    } catch (AiClientException $e) {
+        return [
+            'status' => $e->getHttpStatus(),
+            'data' => [
+                'error' => $e->getMessage(),
+                'code' => $e->getErrorCode(),
+            ],
+        ];
     } catch (OneSignalException $e) {
         return [
             'status' => $e->getHttpStatus(),
