@@ -572,6 +572,261 @@ function handleApiRequest(
             ];
         }
 
+        // GET /debts
+        if ($method === 'GET' && $route === '/debts') {
+            $direction = strtolower(trim((string) ($query['direction'] ?? '')));
+            $status = strtolower(trim((string) ($query['status'] ?? '')));
+            $q = trim((string) ($query['q'] ?? ''));
+
+            if ($direction !== '' && $direction !== 'receivable' && $direction !== 'payable') {
+                return ['status' => 400, 'data' => ['error' => 'Tham số direction chỉ nhận "receivable" hoặc "payable".']];
+            }
+            if ($status !== '' && $status !== 'open' && $status !== 'settled') {
+                return ['status' => 400, 'data' => ['error' => 'Tham số status chỉ nhận "open" hoặc "settled".']];
+            }
+
+            $res = $db->listDebts([
+                'direction' => $direction,
+                'status' => $status,
+                'q' => $q,
+            ]);
+
+            return [
+                'status' => 200,
+                'data' => [
+                    'items' => $res['items'],
+                    'total' => count($res['items']),
+                    'summary' => $res['summary'],
+                ],
+            ];
+        }
+
+        // POST /debts
+        if ($method === 'POST' && $route === '/debts') {
+            $direction = strtolower(trim((string) ($body['direction'] ?? '')));
+            if ($direction !== 'receivable' && $direction !== 'payable') {
+                return ['status' => 400, 'data' => ['error' => 'Chiều nợ phải là "receivable" (người khác nợ tôi) hoặc "payable" (tôi nợ người khác).']];
+            }
+
+            $personName = trim((string) ($body['person_name'] ?? ''));
+            if ($personName === '' || mb_strlen($personName, 'UTF-8') > 120) {
+                return ['status' => 400, 'data' => ['error' => 'Vui lòng nhập tên người vay / cho vay (tối đa 120 ký tự).']];
+            }
+
+            $amount = $parsePositiveIntVnd($body['amount'] ?? null);
+            if ($amount === null) {
+                return ['status' => 400, 'data' => ['error' => 'Số tiền phải là số nguyên dương (VNĐ).']];
+            }
+
+            $reason = trim((string) ($body['reason'] ?? ''));
+            if (mb_strlen($reason, 'UTF-8') > 240) {
+                return ['status' => 400, 'data' => ['error' => 'Lý do ghi nợ tối đa 240 ký tự.']];
+            }
+
+            $debtDate = $normalizeDateTime($body['debt_date'] ?? '');
+            if ($debtDate === null) {
+                return ['status' => 400, 'data' => ['error' => 'Ngày ghi nợ không hợp lệ (YYYY-MM-DD HH:mm:ss).']];
+            }
+
+            $created = $db->createDebt([
+                'direction' => $direction,
+                'person_name' => $personName,
+                'amount' => $amount,
+                'reason' => $reason,
+                'note' => mb_substr(trim((string) ($body['note'] ?? '')), 0, 500, 'UTF-8'),
+                'debt_date' => $debtDate,
+            ]);
+
+            return [
+                'status' => 201,
+                'data' => [
+                    'item' => $created,
+                    'summary' => $db->getDebtSummary(),
+                ],
+            ];
+        }
+
+        // POST /debts/{id}/payments
+        if ($method === 'POST' && preg_match('#^/debts/(\d+)/payments$#', $route, $m) === 1) {
+            $debtId = (int) $m[1];
+            if ($debtId <= 0) {
+                return ['status' => 400, 'data' => ['error' => 'Mã khoản nợ không hợp lệ.']];
+            }
+
+            $existing = $db->getDebtById($debtId, false);
+            if ($existing === null) {
+                return ['status' => 404, 'data' => ['error' => 'Không tìm thấy khoản nợ.']];
+            }
+
+            $settleAll = !empty($body['settle_all']);
+            if ($settleAll) {
+                $amount = (int) $existing['remaining_amount'];
+                if ($amount <= 0) {
+                    return ['status' => 409, 'data' => ['error' => 'Khoản nợ này đã được tất toán xong.']];
+                }
+            } else {
+                $amount = $parsePositiveIntVnd($body['amount'] ?? null);
+                if ($amount === null) {
+                    return ['status' => 400, 'data' => ['error' => 'Số tiền trả phải là số nguyên dương (VNĐ).']];
+                }
+            }
+
+            $paidAt = $normalizeDateTime($body['paid_at'] ?? '');
+            if ($paidAt === null) {
+                return ['status' => 400, 'data' => ['error' => 'Thời gian trả nợ không hợp lệ (YYYY-MM-DD HH:mm:ss).']];
+            }
+
+            $res = $db->addDebtPayment($debtId, [
+                'amount' => $amount,
+                'paid_at' => $paidAt,
+                'note' => mb_substr(trim((string) ($body['note'] ?? '')), 0, 300, 'UTF-8'),
+            ]);
+
+            if ($res['error'] === 'not_found') {
+                return ['status' => 404, 'data' => ['error' => 'Không tìm thấy khoản nợ.']];
+            }
+            if ($res['error'] === 'already_settled') {
+                return ['status' => 409, 'data' => ['error' => 'Khoản nợ này đã được tất toán xong.']];
+            }
+            if ($res['error'] === 'exceeds_remaining') {
+                $remFormatted = number_format((int) ($res['remaining'] ?? 0), 0, ',', '.');
+                return [
+                    'status' => 400,
+                    'data' => [
+                        'error' => "Số tiền trả vượt quá số dư còn lại ({$remFormatted} ₫).",
+                    ],
+                ];
+            }
+
+            return [
+                'status' => 201,
+                'data' => [
+                    'item' => $res['item'],
+                    'payment' => $res['payment'],
+                    'summary' => $db->getDebtSummary(),
+                ],
+            ];
+        }
+
+        // DELETE /debts/{id}/payments/{paymentId}
+        if ($method === 'DELETE' && preg_match('#^/debts/(\d+)/payments/(\d+)$#', $route, $m) === 1) {
+            $debtId = (int) $m[1];
+            $paymentId = (int) $m[2];
+            if ($debtId <= 0 || $paymentId <= 0) {
+                return ['status' => 400, 'data' => ['error' => 'Mã khoản nợ hoặc đợt trả không hợp lệ.']];
+            }
+
+            $res = $db->deleteDebtPayment($debtId, $paymentId);
+            if (!$res['deleted']) {
+                return ['status' => 404, 'data' => ['error' => 'Không tìm thấy đợt trả nợ.']];
+            }
+
+            return [
+                'status' => 200,
+                'data' => [
+                    'deleted' => true,
+                    'item' => $res['item'],
+                    'summary' => $db->getDebtSummary(),
+                ],
+            ];
+        }
+
+        // GET/PATCH/PUT/DELETE /debts/{id}
+        if (preg_match('#^/debts/(\d+)$#', $route, $m) === 1) {
+            $id = (int) $m[1];
+            if ($id <= 0) {
+                return ['status' => 400, 'data' => ['error' => 'Mã khoản nợ không hợp lệ.']];
+            }
+
+            if ($method === 'GET') {
+                $item = $db->getDebtById($id, true);
+                if ($item === null) {
+                    return ['status' => 404, 'data' => ['error' => 'Không tìm thấy khoản nợ.']];
+                }
+                return ['status' => 200, 'data' => ['item' => $item]];
+            }
+
+            if ($method === 'PATCH' || $method === 'PUT') {
+                $existing = $db->getDebtById($id, false);
+                if ($existing === null) {
+                    return ['status' => 404, 'data' => ['error' => 'Không tìm thấy khoản nợ.']];
+                }
+
+                $updates = [];
+                if (array_key_exists('direction', $body)) {
+                    $dir = strtolower(trim((string) $body['direction']));
+                    if ($dir !== 'receivable' && $dir !== 'payable') {
+                        return ['status' => 400, 'data' => ['error' => 'Chiều nợ phải là "receivable" hoặc "payable".']];
+                    }
+                    $updates['direction'] = $dir;
+                }
+                if (array_key_exists('person_name', $body)) {
+                    $person = trim((string) $body['person_name']);
+                    if ($person === '' || mb_strlen($person, 'UTF-8') > 120) {
+                        return ['status' => 400, 'data' => ['error' => 'Tên người vay / cho vay phải từ 1–120 ký tự.']];
+                    }
+                    $updates['person_name'] = $person;
+                }
+                if (array_key_exists('amount', $body)) {
+                    $amount = $parsePositiveIntVnd($body['amount']);
+                    if ($amount === null) {
+                        return ['status' => 400, 'data' => ['error' => 'Số tiền phải là số nguyên dương (VNĐ).']];
+                    }
+                    $updates['amount'] = $amount;
+                }
+                if (array_key_exists('reason', $body)) {
+                    $reason = trim((string) $body['reason']);
+                    if (mb_strlen($reason, 'UTF-8') > 240) {
+                        return ['status' => 400, 'data' => ['error' => 'Lý do ghi nợ tối đa 240 ký tự.']];
+                    }
+                    $updates['reason'] = $reason;
+                }
+                if (array_key_exists('note', $body)) {
+                    $updates['note'] = mb_substr(trim((string) $body['note']), 0, 500, 'UTF-8');
+                }
+                if (array_key_exists('debt_date', $body)) {
+                    $dt = $normalizeDateTime($body['debt_date']);
+                    if ($dt === null) {
+                        return ['status' => 400, 'data' => ['error' => 'Ngày ghi nợ không hợp lệ.']];
+                    }
+                    $updates['debt_date'] = $dt;
+                }
+
+                $res = $db->updateDebt($id, $updates, $formatNow());
+                if ($res['error'] === 'amount_below_paid') {
+                    $paidFmt = number_format((int) ($res['paid_amount'] ?? 0), 0, ',', '.');
+                    return [
+                        'status' => 400,
+                        'data' => [
+                            'error' => "Số tiền gốc không thể nhỏ hơn tổng số tiền đã trả ({$paidFmt} ₫).",
+                        ],
+                    ];
+                }
+
+                return [
+                    'status' => 200,
+                    'data' => [
+                        'item' => $res['item'],
+                        'summary' => $db->getDebtSummary(),
+                    ],
+                ];
+            }
+
+            if ($method === 'DELETE') {
+                $deleted = $db->deleteDebt($id);
+                if (!$deleted) {
+                    return ['status' => 404, 'data' => ['error' => 'Không tìm thấy khoản nợ.']];
+                }
+                return [
+                    'status' => 200,
+                    'data' => [
+                        'deleted' => true,
+                        'summary' => $db->getDebtSummary(),
+                    ],
+                ];
+            }
+        }
+
         return ['status' => 404, 'data' => ['error' => 'API endpoint không tồn tại.']];
     } catch (OneSignalException $e) {
         return [

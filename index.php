@@ -112,6 +112,15 @@ header('Referrer-Policy: same-origin');
               <span id="notifyBtnLabel">Nhắc nhở</span>
             </button>
 
+            <a href="debts.php" class="btn-glass btn-link-reset" title="Mở trang Sổ ghi nợ">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" />
+                <path d="M8 7h6" />
+                <path d="M8 11h8" />
+              </svg>
+              <span>Sổ nợ</span>
+            </a>
+
             <button type="button" id="openAddBtn" class="btn-candy">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 5v14M5 12h14" />

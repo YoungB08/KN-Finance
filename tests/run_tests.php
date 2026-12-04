@@ -514,5 +514,107 @@ runTest('POST /notifications/send supports custom & all presets and records logs
     assertSameValue('custom', $logsRes['data']['logs'][1]['kind'], 'Previous custom log');
 });
 
+// Test 10: Debts CRUD, partial payments, overpayment rejection, quick settle, and payment deletion reopen
+runTest('Debts API supports two-way debts, partial payments, quick settle, and reopen on payment delete', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig();
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', 'dummy-key');
+
+    // Reject invalid direction
+    $badDir = handleApiRequest('POST', '/debts', [], [
+        'direction' => 'unknown',
+        'person_name' => 'Minh Anh',
+        'amount' => 500000,
+    ], $config, $db, $sepayClient);
+    assertSameValue(400, $badDir['status'], 'Reject invalid direction');
+
+    // Create receivable (Người khác nợ tôi)
+    $recRes = handleApiRequest('POST', '/debts', [], [
+        'direction' => 'receivable',
+        'person_name' => 'Minh Anh',
+        'amount' => 1000000,
+        'reason' => 'Ứng tiền ăn nhóm',
+        'debt_date' => '2026-12-01 12:00:00',
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $recRes['status'], 'Create receivable status');
+    $recId = $recRes['data']['item']['id'];
+    assertSameValue(1000000, $recRes['data']['item']['remaining_amount'], 'Initial remaining');
+    assertSameValue('open', $recRes['data']['item']['status'], 'Initial status open');
+
+    // Create payable (Tôi nợ người khác)
+    $payRes = handleApiRequest('POST', '/debts', [], [
+        'direction' => 'payable',
+        'person_name' => 'Quốc Bảo',
+        'amount' => 400000,
+        'reason' => 'Mượn tiền đổ xăng',
+        'debt_date' => '2026-12-02 18:30:00',
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $payRes['status'], 'Create payable status');
+    $payId = $payRes['data']['item']['id'];
+
+    // Partial payment 1: 300,000 on receivable
+    $p1 = handleApiRequest('POST', "/debts/{$recId}/payments", [], [
+        'amount' => 300000,
+        'paid_at' => '2026-12-03 10:00:00',
+        'note' => 'Chuyển khoản đợt 1',
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $p1['status'], 'Partial payment 1 ok');
+    assertSameValue(300000, $p1['data']['item']['paid_amount'], 'Paid amount after p1');
+    assertSameValue(700000, $p1['data']['item']['remaining_amount'], 'Remaining after p1');
+    assertSameValue('open', $p1['data']['item']['status'], 'Still open after partial');
+
+    // Reject overpayment (> 700,000)
+    $over = handleApiRequest('POST', "/debts/{$recId}/payments", [], [
+        'amount' => 700001,
+        'paid_at' => '2026-12-03 11:00:00',
+    ], $config, $db, $sepayClient);
+    assertSameValue(400, $over['status'], 'Reject overpayment');
+
+    // Reject reducing debt amount below paid_amount (300,000)
+    $belowPaid = handleApiRequest('PATCH', "/debts/{$recId}", [], [
+        'amount' => 250000,
+    ], $config, $db, $sepayClient);
+    assertSameValue(400, $belowPaid['status'], 'Reject amount below already paid');
+
+    // Quick settle remaining 700,000
+    $settle = handleApiRequest('POST', "/debts/{$recId}/payments", [], [
+        'settle_all' => true,
+        'paid_at' => '2026-12-04 09:00:00',
+        'note' => 'Tất toán nhanh',
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $settle['status'], 'Quick settle ok');
+    assertSameValue(1000000, $settle['data']['item']['paid_amount'], 'Paid equals total');
+    assertSameValue(0, $settle['data']['item']['remaining_amount'], 'Remaining is zero');
+    assertSameValue('settled', $settle['data']['item']['status'], 'Status becomes settled');
+    $settlePaymentId = $settle['data']['payment']['id'];
+
+    // Summary check: receivable_remaining=0, payable_remaining=400000, net=-400000
+    assertSameValue(0, $settle['data']['summary']['receivable_remaining'], 'Receivable remaining 0');
+    assertSameValue(400000, $settle['data']['summary']['payable_remaining'], 'Payable remaining 400k');
+    assertSameValue(-400000, $settle['data']['summary']['net_balance'], 'Net balance -400k');
+    assertSameValue(1, $settle['data']['summary']['open_count'], '1 open debt');
+    assertSameValue(1, $settle['data']['summary']['settled_count'], '1 settled debt');
+
+    // Delete the settlement payment -> debt must automatically reopen
+    $delPay = handleApiRequest('DELETE', "/debts/{$recId}/payments/{$settlePaymentId}", [], [], $config, $db, $sepayClient);
+    assertSameValue(200, $delPay['status'], 'Delete payment ok');
+    assertSameValue('open', $delPay['data']['item']['status'], 'Debt reopened after deleting payment');
+    assertSameValue(700000, $delPay['data']['item']['remaining_amount'], 'Remaining restored to 700k');
+
+    // Filter GET /debts by direction and search query
+    $filtered = handleApiRequest('GET', '/debts', ['direction' => 'payable', 'q' => 'Bảo'], [], $config, $db, $sepayClient);
+    assertSameValue(200, $filtered['status'], 'List filtered debts ok');
+    assertSameValue(1, $filtered['data']['total'], '1 matching payable');
+    assertSameValue($payId, $filtered['data']['items'][0]['id'], 'Matched payable id');
+
+    // Delete debt removes it cleanly
+    $delDebt = handleApiRequest('DELETE', "/debts/{$payId}", [], [], $config, $db, $sepayClient);
+    assertSameValue(200, $delDebt['status'], 'Delete debt ok');
+    assertSameValue(0, $delDebt['data']['summary']['payable_remaining'], 'Payable remaining after delete');
+
+    // Verify transactions table remained completely untouched (0 rows)
+    assertSameValue(0, count($db->listTransactions()), 'Transactions table untouched by debts');
+});
+
 echo "\nSummary: {$passed} passed, {$failed} failed\n";
 exit($failed > 0 ? 1 : 0);

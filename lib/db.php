@@ -125,6 +125,36 @@ final class FinanceDb
             );
 
             CREATE INDEX IF NOT EXISTS idx_notif_created ON notification_logs (id DESC);
+
+            CREATE TABLE IF NOT EXISTS debts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                direction TEXT NOT NULL CHECK (direction IN ('receivable', 'payable')),
+                person_name TEXT NOT NULL,
+                amount INTEGER NOT NULL CHECK (amount > 0),
+                reason TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                debt_date TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'settled')),
+                settled_at TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_debts_status ON debts (status);
+            CREATE INDEX IF NOT EXISTS idx_debts_direction ON debts (direction);
+            CREATE INDEX IF NOT EXISTS idx_debts_date ON debts (debt_date DESC);
+
+            CREATE TABLE IF NOT EXISTS debt_payments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                debt_id INTEGER NOT NULL,
+                amount INTEGER NOT NULL CHECK (amount > 0),
+                paid_at TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                FOREIGN KEY (debt_id) REFERENCES debts(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_debt_payments_debt_id ON debt_payments (debt_id, paid_at DESC);
         ");
     }
 
@@ -628,6 +658,418 @@ final class FinanceDb
             $rows[] = $row;
         }
         return $rows;
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     * @return array<string, mixed>|null
+     */
+    public function createDebt(array $data): ?array
+    {
+        $stmt = $this->pdo->prepare("
+            INSERT INTO debts (direction, person_name, amount, reason, note, debt_date, status, settled_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'open', NULL)
+        ");
+        $stmt->execute([
+            (string) $data['direction'],
+            (string) $data['person_name'],
+            (int) $data['amount'],
+            (string) ($data['reason'] ?? ''),
+            (string) ($data['note'] ?? ''),
+            (string) $data['debt_date'],
+        ]);
+
+        return $this->getDebtById((int) $this->pdo->lastInsertId(), true);
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function getDebtById(int $id, bool $withPayments = true): ?array
+    {
+        $stmt = $this->pdo->prepare('
+            SELECT d.id, d.direction, d.person_name, d.amount, d.reason, d.note,
+                   d.debt_date, d.status, d.settled_at, d.created_at, d.updated_at,
+                   COALESCE(SUM(p.amount), 0) AS paid_amount,
+                   COUNT(p.id) AS payments_count
+            FROM debts d
+            LEFT JOIN debt_payments p ON p.debt_id = d.id
+            WHERE d.id = ?
+            GROUP BY d.id
+        ');
+        $stmt->execute([$id]);
+        $row = $stmt->fetch();
+        if ($row === false) {
+            return null;
+        }
+
+        $debt = $this->castDebtRow($row);
+        if ($withPayments) {
+            $debt['payments'] = $this->listDebtPayments($id);
+        }
+        return $debt;
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    public function listDebtPayments(int $debtId): array
+    {
+        $stmt = $this->pdo->prepare('
+            SELECT id, debt_id, amount, paid_at, note, created_at
+            FROM debt_payments
+            WHERE debt_id = ?
+            ORDER BY paid_at DESC, id DESC
+        ');
+        $stmt->execute([$debtId]);
+        $rows = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $rows[] = $this->castDebtPaymentRow($row);
+        }
+        return $rows;
+    }
+
+    /**
+     * @param array<string, mixed> $filters
+     * @return array{items: array<int, array<string, mixed>>, summary: array<string, int>}
+     */
+    public function listDebts(array $filters = []): array
+    {
+        $conditions = [];
+        $params = [];
+
+        $direction = trim((string) ($filters['direction'] ?? ''));
+        $status = trim((string) ($filters['status'] ?? ''));
+        $q = trim((string) ($filters['q'] ?? ''));
+        $limit = min(max((int) ($filters['limit'] ?? 200), 1), 500);
+
+        if ($direction === 'receivable' || $direction === 'payable') {
+            $conditions[] = 'd.direction = ?';
+            $params[] = $direction;
+        }
+
+        if ($status === 'open' || $status === 'settled') {
+            $conditions[] = 'd.status = ?';
+            $params[] = $status;
+        }
+
+        if ($q !== '') {
+            $pattern = '%' . $q . '%';
+            $conditions[] = '(d.person_name LIKE ? OR d.reason LIKE ? OR d.note LIKE ?)';
+            array_push($params, $pattern, $pattern, $pattern);
+        }
+
+        $whereClause = count($conditions) > 0 ? 'WHERE ' . implode(' AND ', $conditions) : '';
+        $params[] = $limit;
+
+        $stmt = $this->pdo->prepare("
+            SELECT d.id, d.direction, d.person_name, d.amount, d.reason, d.note,
+                   d.debt_date, d.status, d.settled_at, d.created_at, d.updated_at,
+                   COALESCE(SUM(p.amount), 0) AS paid_amount,
+                   COUNT(p.id) AS payments_count
+            FROM debts d
+            LEFT JOIN debt_payments p ON p.debt_id = d.id
+            {$whereClause}
+            GROUP BY d.id
+            ORDER BY CASE WHEN d.status = 'open' THEN 0 ELSE 1 END ASC, d.debt_date DESC, d.id DESC
+            LIMIT ?
+        ");
+        $stmt->execute($params);
+
+        $items = [];
+        $debtIds = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $debt = $this->castDebtRow($row);
+            $debt['payments'] = [];
+            $items[] = $debt;
+            $debtIds[] = $debt['id'];
+        }
+
+        if (count($debtIds) > 0) {
+            $placeholders = implode(',', array_fill(0, count($debtIds), '?'));
+            $payStmt = $this->pdo->prepare("
+                SELECT id, debt_id, amount, paid_at, note, created_at
+                FROM debt_payments
+                WHERE debt_id IN ({$placeholders})
+                ORDER BY paid_at DESC, id DESC
+            ");
+            $payStmt->execute($debtIds);
+
+            $byDebt = [];
+            foreach ($payStmt->fetchAll() as $pRow) {
+                $casted = $this->castDebtPaymentRow($pRow);
+                $byDebt[$casted['debt_id']][] = $casted;
+            }
+
+            foreach ($items as &$item) {
+                $item['payments'] = $byDebt[$item['id']] ?? [];
+            }
+            unset($item);
+        }
+
+        return [
+            'items' => $items,
+            'summary' => $this->getDebtSummary(),
+        ];
+    }
+
+    /**
+     * @return array<string, int>
+     */
+    public function getDebtSummary(): array
+    {
+        $stmt = $this->pdo->query("
+            SELECT
+                COALESCE(SUM(CASE WHEN direction = 'receivable' AND status = 'open' THEN MAX(amount - paid_amount, 0) ELSE 0 END), 0) AS receivable_remaining,
+                COALESCE(SUM(CASE WHEN direction = 'payable' AND status = 'open' THEN MAX(amount - paid_amount, 0) ELSE 0 END), 0) AS payable_remaining,
+                SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) AS open_count,
+                SUM(CASE WHEN status = 'settled' THEN 1 ELSE 0 END) AS settled_count,
+                SUM(CASE WHEN direction = 'receivable' AND status = 'open' THEN 1 ELSE 0 END) AS receivable_open_count,
+                SUM(CASE WHEN direction = 'payable' AND status = 'open' THEN 1 ELSE 0 END) AS payable_open_count,
+                COUNT(*) AS total_count
+            FROM (
+                SELECT d.id, d.direction, d.amount, d.status, COALESCE(SUM(p.amount), 0) AS paid_amount
+                FROM debts d
+                LEFT JOIN debt_payments p ON p.debt_id = d.id
+                GROUP BY d.id
+            ) sub
+        ");
+        $row = $stmt->fetch() ?: [];
+
+        $receivableRemaining = (int) ($row['receivable_remaining'] ?? 0);
+        $payableRemaining = (int) ($row['payable_remaining'] ?? 0);
+
+        return [
+            'receivable_remaining' => $receivableRemaining,
+            'payable_remaining' => $payableRemaining,
+            'net_balance' => $receivableRemaining - $payableRemaining,
+            'open_count' => (int) ($row['open_count'] ?? 0),
+            'settled_count' => (int) ($row['settled_count'] ?? 0),
+            'receivable_open_count' => (int) ($row['receivable_open_count'] ?? 0),
+            'payable_open_count' => (int) ($row['payable_open_count'] ?? 0),
+            'total_count' => (int) ($row['total_count'] ?? 0),
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $updates
+     * @return array{item: array<string, mixed>|null, error: string|null, paid_amount?: int}
+     */
+    public function updateDebt(int $id, array $updates, ?string $nowStr = null): array
+    {
+        $existing = $this->getDebtById($id, false);
+        if ($existing === null) {
+            return ['item' => null, 'error' => 'not_found'];
+        }
+
+        $nextDirection = array_key_exists('direction', $updates)
+            ? (string) $updates['direction']
+            : (string) $existing['direction'];
+        $nextPerson = array_key_exists('person_name', $updates)
+            ? (string) $updates['person_name']
+            : (string) $existing['person_name'];
+        $nextAmount = array_key_exists('amount', $updates)
+            ? (int) $updates['amount']
+            : (int) $existing['amount'];
+        $nextReason = array_key_exists('reason', $updates)
+            ? (string) $updates['reason']
+            : (string) $existing['reason'];
+        $nextNote = array_key_exists('note', $updates)
+            ? (string) $updates['note']
+            : (string) $existing['note'];
+        $nextDate = array_key_exists('debt_date', $updates)
+            ? (string) $updates['debt_date']
+            : (string) $existing['debt_date'];
+
+        $paidAmount = (int) $existing['paid_amount'];
+        if ($nextAmount < $paidAmount) {
+            return ['item' => null, 'error' => 'amount_below_paid', 'paid_amount' => $paidAmount];
+        }
+
+        $nextStatus = $nextAmount === $paidAmount ? 'settled' : 'open';
+        $nextSettledAt = $nextStatus === 'settled'
+            ? ($existing['settled_at'] ?: ($nowStr ?? date('Y-m-d H:i:s')))
+            : null;
+
+        $stmt = $this->pdo->prepare("
+            UPDATE debts
+            SET direction = ?, person_name = ?, amount = ?, reason = ?, note = ?,
+                debt_date = ?, status = ?, settled_at = ?, updated_at = datetime('now')
+            WHERE id = ?
+        ");
+        $stmt->execute([
+            $nextDirection,
+            $nextPerson,
+            $nextAmount,
+            $nextReason,
+            $nextNote,
+            $nextDate,
+            $nextStatus,
+            $nextSettledAt,
+            $id,
+        ]);
+
+        return ['item' => $this->getDebtById($id, true), 'error' => null];
+    }
+
+    public function deleteDebt(int $id): bool
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM debts WHERE id = ?');
+        $stmt->execute([$id]);
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     * @return array{item: array<string, mixed>|null, payment: array<string, mixed>|null, error: string|null, remaining?: int}
+     */
+    public function addDebtPayment(int $debtId, array $data): array
+    {
+        $this->pdo->beginTransaction();
+        try {
+            $existing = $this->getDebtById($debtId, false);
+            if ($existing === null) {
+                $this->pdo->rollBack();
+                return ['item' => null, 'payment' => null, 'error' => 'not_found'];
+            }
+
+            $remaining = (int) $existing['remaining_amount'];
+            if ($remaining <= 0) {
+                $this->pdo->rollBack();
+                return ['item' => null, 'payment' => null, 'error' => 'already_settled', 'remaining' => 0];
+            }
+
+            $payAmount = (int) $data['amount'];
+            if ($payAmount > $remaining) {
+                $this->pdo->rollBack();
+                return ['item' => null, 'payment' => null, 'error' => 'exceeds_remaining', 'remaining' => $remaining];
+            }
+
+            $paidAt = (string) $data['paid_at'];
+            $note = (string) ($data['note'] ?? '');
+
+            $insertStmt = $this->pdo->prepare('
+                INSERT INTO debt_payments (debt_id, amount, paid_at, note)
+                VALUES (?, ?, ?, ?)
+            ');
+            $insertStmt->execute([$debtId, $payAmount, $paidAt, $note]);
+            $paymentId = (int) $this->pdo->lastInsertId();
+
+            $newPaid = (int) $existing['paid_amount'] + $payAmount;
+            if ($newPaid >= (int) $existing['amount']) {
+                $upd = $this->pdo->prepare("
+                    UPDATE debts
+                    SET status = 'settled', settled_at = ?, updated_at = datetime('now')
+                    WHERE id = ?
+                ");
+                $upd->execute([$paidAt, $debtId]);
+            } else {
+                $upd = $this->pdo->prepare("
+                    UPDATE debts
+                    SET status = 'open', settled_at = NULL, updated_at = datetime('now')
+                    WHERE id = ?
+                ");
+                $upd->execute([$debtId]);
+            }
+
+            $pStmt = $this->pdo->prepare('SELECT id, debt_id, amount, paid_at, note, created_at FROM debt_payments WHERE id = ?');
+            $pStmt->execute([$paymentId]);
+            $paymentRow = $pStmt->fetch();
+
+            $this->pdo->commit();
+
+            return [
+                'item' => $this->getDebtById($debtId, true),
+                'payment' => $paymentRow === false ? null : $this->castDebtPaymentRow($paymentRow),
+                'error' => null,
+            ];
+        } catch (Throwable $e) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * @return array{item: array<string, mixed>|null, deleted: bool}
+     */
+    public function deleteDebtPayment(int $debtId, int $paymentId): array
+    {
+        $this->pdo->beginTransaction();
+        try {
+            $delStmt = $this->pdo->prepare('DELETE FROM debt_payments WHERE id = ? AND debt_id = ?');
+            $delStmt->execute([$paymentId, $debtId]);
+            if ($delStmt->rowCount() === 0) {
+                $this->pdo->rollBack();
+                return ['item' => null, 'deleted' => false];
+            }
+
+            $debt = $this->getDebtById($debtId, false);
+            if ($debt !== null) {
+                if ((int) $debt['paid_amount'] < (int) $debt['amount']) {
+                    $upd = $this->pdo->prepare("
+                        UPDATE debts
+                        SET status = 'open', settled_at = NULL, updated_at = datetime('now')
+                        WHERE id = ?
+                    ");
+                    $upd->execute([$debtId]);
+                } else {
+                    $upd = $this->pdo->prepare("UPDATE debts SET updated_at = datetime('now') WHERE id = ?");
+                    $upd->execute([$debtId]);
+                }
+            }
+
+            $this->pdo->commit();
+            return ['item' => $this->getDebtById($debtId, true), 'deleted' => true];
+        } catch (Throwable $e) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     * @return array<string, mixed>
+     */
+    private function castDebtRow(array $row): array
+    {
+        $amount = (int) $row['amount'];
+        $paidAmount = (int) ($row['paid_amount'] ?? 0);
+        return [
+            'id' => (int) $row['id'],
+            'direction' => (string) $row['direction'],
+            'person_name' => (string) $row['person_name'],
+            'amount' => $amount,
+            'paid_amount' => $paidAmount,
+            'remaining_amount' => max($amount - $paidAmount, 0),
+            'payments_count' => (int) ($row['payments_count'] ?? 0),
+            'reason' => (string) $row['reason'],
+            'note' => (string) $row['note'],
+            'debt_date' => (string) $row['debt_date'],
+            'status' => (string) $row['status'],
+            'settled_at' => $row['settled_at'] !== null ? (string) $row['settled_at'] : null,
+            'created_at' => (string) $row['created_at'],
+            'updated_at' => (string) $row['updated_at'],
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     * @return array<string, mixed>
+     */
+    private function castDebtPaymentRow(array $row): array
+    {
+        return [
+            'id' => (int) $row['id'],
+            'debt_id' => (int) $row['debt_id'],
+            'amount' => (int) $row['amount'],
+            'paid_at' => (string) $row['paid_at'],
+            'note' => (string) $row['note'],
+            'created_at' => (string) $row['created_at'],
+        ];
     }
 
     /**
