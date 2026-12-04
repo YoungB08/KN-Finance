@@ -3,7 +3,7 @@ const state = {
   year: now.getFullYear(),
   month: now.getMonth() + 1,
   configured: false,
-  model: 'kimi-k3',
+  model: 'gpt-4o',
   messages: [],
   isAnalyzing: false,
   isChatting: false,
@@ -204,7 +204,7 @@ async function loadStatus() {
     });
 
     state.configured = Boolean(data.configured);
-    state.model = data.model || 'kimi-k3';
+    state.model = data.model || 'gpt-4o';
 
     if (state.configured) {
       els.modelBadge.textContent = `${state.model} · SẴN SÀNG`;

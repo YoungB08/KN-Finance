@@ -113,7 +113,7 @@ function loadAppConfig(?string $baseDir = null, ?array $overrideEnv = null): arr
 
     $aiApiUrl = $get('AI_API_URL', 'https://modelapi.vn/v1/chat/completions');
     $aiApiKey = $get('AI_API_KEY', '');
-    $aiModel = $get('AI_MODEL', 'kimi-k3');
+    $aiModel = $get('AI_MODEL', 'gpt-4o');
 
     $remindMinutes = (int) $get('REMIND_INTERVAL_MINUTES', '60');
     if ($remindMinutes < 1) {

@@ -753,7 +753,7 @@ runTest('AI endpoints fail closed without key and support analyze & chat with an
     $configNoKey = makeTestConfig([
         'ai_api_url' => 'https://modelapi.vn/v1/chat/completions',
         'ai_api_key' => '',
-        'ai_model' => 'kimi-k3',
+        'ai_model' => 'gpt-4o',
         'has_ai_config' => false,
     ]);
     $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', 'dummy-key');
@@ -794,13 +794,13 @@ runTest('AI endpoints fail closed without key and support analyze & chat with an
     $aiClient = new AiClient(
         'https://modelapi.vn/v1/chat/completions',
         'test-ai-key',
-        'kimi-k3',
+        'gpt-4o',
         function (string $url, array $headers, string $body) use (&$capturedPayloads): array {
             $capturedPayloads[] = json_decode($body, true);
             return [
                 'status' => 200,
                 'body' => json_encode([
-                    'model' => 'kimi-k3',
+                    'model' => 'gpt-4o',
                     'choices' => [
                         ['message' => ['role' => 'assistant', 'content' => '**Đánh giá:** Chi tiêu hợp lý, nên tiết kiệm thêm 20%.']],
                     ],
@@ -812,7 +812,7 @@ runTest('AI endpoints fail closed without key and support analyze & chat with an
     $configWithKey = makeTestConfig([
         'ai_api_url' => 'https://modelapi.vn/v1/chat/completions',
         'ai_api_key' => 'test-ai-key',
-        'ai_model' => 'kimi-k3',
+        'ai_model' => 'gpt-4o',
         'has_ai_config' => true,
     ]);
 
@@ -825,7 +825,7 @@ runTest('AI endpoints fail closed without key and support analyze & chat with an
     // POST /ai/analyze
     $an = handleApiRequest('POST', '/ai/analyze', [], ['month' => '2026-12'], $configWithKey, $db, $sepayClient, null, null, $aiClient);
     assertSameValue(200, $an['status'], 'AI analyze ok');
-    assertSameValue('kimi-k3', $an['data']['model'], 'Model returned');
+    assertSameValue('gpt-4o', $an['data']['model'], 'Model returned');
     assertSameValue(true, str_contains($an['data']['analysis'], 'tiết kiệm'), 'Analysis content returned');
 
     // Verify account/reference secrets were NOT leaked into prompt
