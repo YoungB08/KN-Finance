@@ -112,6 +112,13 @@ header('Referrer-Policy: same-origin');
               <span id="notifyBtnLabel">Nhắc nhở</span>
             </button>
 
+            <button type="button" id="openRulesBtn" class="btn-glass" title="Quản lý quy tắc tự động phân loại giao dịch SePay">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z" />
+              </svg>
+              <span>Quy tắc</span>
+            </button>
+
             <a href="debts.php" class="btn-glass btn-link-reset" title="Mở trang Sổ ghi nợ">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" />
@@ -413,6 +420,28 @@ header('Referrer-Policy: same-origin');
               placeholder="Chi tiết hóa đơn, người đi cùng hoặc nhắc nhở..."
             ></textarea>
           </div>
+
+          <label class="checkbox-glass-row" for="txExcludeStatsInput">
+            <input type="checkbox" id="txExcludeStatsInput" />
+            <span>
+              <strong>Không tính vào tổng thu / chi tháng</strong>
+              <small>Dùng cho chuyển khoản nội bộ (VD: sang TK tiết kiệm TPBank) hoặc chi hộ / hoàn tiền.</small>
+            </span>
+          </label>
+
+          <!-- Optional: Link this saved transaction as a debt payment -->
+          <div id="linkDebtBox" class="link-debt-box hidden">
+            <div class="link-debt-head">
+              <span class="field-label">Gắn giao dịch này vào Sổ nợ</span>
+              <span class="section-subtitle">Tự động ghi nhận đợt trả nợ</span>
+            </div>
+            <div class="link-debt-controls">
+              <select id="linkDebtSelect" class="select-glass">
+                <option value="">-- Chọn khoản nợ đang mở --</option>
+              </select>
+              <button type="button" id="linkDebtBtn" class="btn-glass btn-sm">Gắn trả nợ</button>
+            </div>
+          </div>
         </div>
 
         <p id="txFormError" class="form-error hidden" role="alert"></p>
@@ -513,6 +542,93 @@ header('Referrer-Policy: same-origin');
           </div>
         </div>
       </form>
+    </dialog>
+
+    <!-- Modal: Auto-categorization Rules -->
+    <dialog id="rulesDialog" class="glass-dialog" aria-labelledby="rulesDialogTitle">
+      <div class="dialog-inner">
+        <div class="dialog-header">
+          <div>
+            <h2 id="rulesDialogTitle" class="dialog-title">Quy tắc tự động phân loại</h2>
+            <p class="dialog-subtitle">Tự động gắn danh mục, lý do hoặc loại khỏi thu/chi khi đồng bộ SePay</p>
+          </div>
+          <button type="button" id="closeRulesDialogBtn" class="btn-icon" aria-label="Đóng hộp thoại quy tắc">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+
+        <form id="ruleForm" class="form-stack" novalidate>
+          <div class="form-row-2">
+            <div class="field">
+              <label for="ruleKeywordInput" class="field-label">Từ khóa trong nội dung CK (ngăn bằng |) *</label>
+              <input
+                type="text"
+                id="ruleKeywordInput"
+                class="input-glass font-metric"
+                placeholder="VD: GRAB|XANHSM hoặc TPBANK"
+                maxlength="160"
+                required
+              />
+            </div>
+
+            <div class="field">
+              <label for="ruleTypeSelect" class="field-label">Áp dụng cho chiều</label>
+              <select id="ruleTypeSelect" class="select-glass full-width">
+                <option value="all">Cả tiền vào &amp; tiền ra</option>
+                <option value="out">Chỉ tiền ra</option>
+                <option value="in">Chỉ tiền vào</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-row-2">
+            <div class="field">
+              <label for="ruleCategorySelect" class="field-label">Gắn vào danh mục</label>
+              <select id="ruleCategorySelect" class="select-glass full-width"></select>
+            </div>
+
+            <div class="field">
+              <label for="ruleReasonInput" class="field-label">Lý do tự điền (tùy chọn)</label>
+              <input
+                type="text"
+                id="ruleReasonInput"
+                class="input-glass"
+                placeholder="VD: Đặt xe công nghệ, Chuyển quỹ TPBank..."
+                maxlength="240"
+              />
+            </div>
+          </div>
+
+          <label class="checkbox-glass-row" for="ruleExcludeInput">
+            <input type="checkbox" id="ruleExcludeInput" />
+            <span>
+              <strong>Tự động đánh dấu "Không tính vào tổng thu/chi"</strong>
+              <small>Rất tiện cho giao dịch chuyển tiền sang TK tiết kiệm TPBank.</small>
+            </span>
+          </label>
+
+          <p id="ruleFormError" class="form-error hidden" role="alert"></p>
+
+          <div class="rules-form-actions">
+            <button type="submit" id="saveRuleBtn" class="btn-candy btn-sm">+ Thêm quy tắc</button>
+            <button type="button" id="applyRulesBtn" class="btn-glass btn-sm">Áp dụng cho GD chưa gắn lý do</button>
+          </div>
+        </form>
+
+        <div class="debt-history-block">
+          <div class="breakdown-head">
+            <h3 class="breakdown-title">Danh sách quy tắc</h3>
+            <span id="rulesCountBadge" class="font-metric breakdown-count">0 quy tắc</span>
+          </div>
+          <div id="rulesList" class="rules-list" aria-live="polite"></div>
+        </div>
+
+        <div class="dialog-footer">
+          <div class="dialog-footer-right">
+            <button type="button" id="closeRulesFooterBtn" class="btn-ghost">Đóng</button>
+          </div>
+        </div>
+      </div>
     </dialog>
 
     <!-- Toast Container -->

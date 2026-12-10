@@ -200,6 +200,7 @@ function handleApiRequest(
                 'note' => mb_substr(trim((string) ($body['note'] ?? '')), 0, 500, 'UTF-8'),
                 'transaction_content' => mb_substr(trim((string) ($body['transaction_content'] ?? '')), 0, 500, 'UTF-8'),
                 'bank_brand_name' => mb_substr(trim((string) ($body['bank_brand_name'] ?? 'Tiền mặt')) ?: 'Tiền mặt', 0, 40, 'UTF-8'),
+                'exclude_from_stats' => !empty($body['exclude_from_stats']) ? 1 : 0,
             ]);
 
             return ['status' => 201, 'data' => ['item' => $created]];
@@ -233,6 +234,10 @@ function handleApiRequest(
 
                 if (array_key_exists('note', $body)) {
                     $updates['note'] = mb_substr(trim((string) $body['note']), 0, 500, 'UTF-8');
+                }
+
+                if (array_key_exists('exclude_from_stats', $body)) {
+                    $updates['exclude_from_stats'] = !empty($body['exclude_from_stats']) ? 1 : 0;
                 }
 
                 if ($existing['source'] === 'manual') {
@@ -613,6 +618,109 @@ function handleApiRequest(
             ];
         }
 
+        // GET /rules — list auto-categorization rules
+        if ($method === 'GET' && $route === '/rules') {
+            $items = $db->listCategoryRules(false);
+            return ['status' => 200, 'data' => ['items' => $items, 'total' => count($items)]];
+        }
+
+        // POST /rules — create auto-categorization rule
+        if ($method === 'POST' && $route === '/rules') {
+            $keyword = trim((string) ($body['keyword'] ?? ''));
+            if ($keyword === '' || mb_strlen($keyword, 'UTF-8') > 160) {
+                return ['status' => 400, 'data' => ['error' => 'Từ khóa quy tắc phải từ 1–160 ký tự (có thể ngăn nhiều từ khóa bằng dấu |).']];
+            }
+
+            $transferType = strtolower(trim((string) ($body['transfer_type'] ?? 'all')));
+            if (!in_array($transferType, ['all', 'in', 'out'], true)) {
+                return ['status' => 400, 'data' => ['error' => 'Chiều áp dụng chỉ nhận "all", "in" hoặc "out".']];
+            }
+
+            $category = $sanitizeCategory($body['category'] ?? '', $transferType === 'in' ? 'in' : 'out');
+            $defaultReason = mb_substr(trim((string) ($body['default_reason'] ?? '')), 0, 240, 'UTF-8');
+            $excludeFromStats = !empty($body['exclude_from_stats']) ? 1 : 0;
+            $priority = isset($body['priority']) ? max(1, min(9999, (int) $body['priority'])) : 100;
+            $active = array_key_exists('active', $body) ? (!empty($body['active']) ? 1 : 0) : 1;
+
+            $created = $db->createCategoryRule([
+                'keyword' => $keyword,
+                'transfer_type' => $transferType,
+                'category' => $category,
+                'default_reason' => $defaultReason,
+                'exclude_from_stats' => $excludeFromStats,
+                'priority' => $priority,
+                'active' => $active,
+            ]);
+
+            return ['status' => 201, 'data' => ['item' => $created]];
+        }
+
+        // POST /rules/apply — apply active rules to existing unannotated transactions
+        if ($method === 'POST' && $route === '/rules/apply') {
+            $dryRun = !empty($body['dry_run']);
+            $bankAccountId = $lockedBankId !== '' ? $lockedBankId : trim((string) ($body['bank_account_id'] ?? ''));
+            $res = $db->applyCategoryRulesToExisting($dryRun, $bankAccountId, $lockedBankId !== '');
+            return ['status' => 200, 'data' => $res];
+        }
+
+        // PATCH/PUT/DELETE /rules/{id}
+        if (preg_match('#^/rules/(\d+)$#', $route, $m) === 1) {
+            $ruleId = (int) $m[1];
+            if ($ruleId <= 0) {
+                return ['status' => 400, 'data' => ['error' => 'Mã quy tắc không hợp lệ.']];
+            }
+
+            if ($method === 'PATCH' || $method === 'PUT') {
+                $existing = $db->getCategoryRuleById($ruleId);
+                if ($existing === null) {
+                    return ['status' => 404, 'data' => ['error' => 'Không tìm thấy quy tắc.']];
+                }
+
+                $updates = [];
+                if (array_key_exists('keyword', $body)) {
+                    $kw = trim((string) $body['keyword']);
+                    if ($kw === '' || mb_strlen($kw, 'UTF-8') > 160) {
+                        return ['status' => 400, 'data' => ['error' => 'Từ khóa quy tắc phải từ 1–160 ký tự.']];
+                    }
+                    $updates['keyword'] = $kw;
+                }
+                if (array_key_exists('transfer_type', $body)) {
+                    $tt = strtolower(trim((string) $body['transfer_type']));
+                    if (!in_array($tt, ['all', 'in', 'out'], true)) {
+                        return ['status' => 400, 'data' => ['error' => 'Chiều áp dụng chỉ nhận "all", "in" hoặc "out".']];
+                    }
+                    $updates['transfer_type'] = $tt;
+                }
+                if (array_key_exists('category', $body)) {
+                    $targetType = (string) ($updates['transfer_type'] ?? $existing['transfer_type']);
+                    $updates['category'] = $sanitizeCategory($body['category'], $targetType === 'in' ? 'in' : 'out');
+                }
+                if (array_key_exists('default_reason', $body)) {
+                    $updates['default_reason'] = mb_substr(trim((string) $body['default_reason']), 0, 240, 'UTF-8');
+                }
+                if (array_key_exists('exclude_from_stats', $body)) {
+                    $updates['exclude_from_stats'] = !empty($body['exclude_from_stats']) ? 1 : 0;
+                }
+                if (array_key_exists('priority', $body)) {
+                    $updates['priority'] = max(1, min(9999, (int) $body['priority']));
+                }
+                if (array_key_exists('active', $body)) {
+                    $updates['active'] = !empty($body['active']) ? 1 : 0;
+                }
+
+                $updated = $db->updateCategoryRule($ruleId, $updates);
+                return ['status' => 200, 'data' => ['item' => $updated]];
+            }
+
+            if ($method === 'DELETE') {
+                $deleted = $db->deleteCategoryRule($ruleId);
+                if (!$deleted) {
+                    return ['status' => 404, 'data' => ['error' => 'Không tìm thấy quy tắc.']];
+                }
+                return ['status' => 200, 'data' => ['deleted' => true]];
+            }
+        }
+
         // GET /debts
         if ($method === 'GET' && $route === '/debts') {
             $direction = strtolower(trim((string) ($query['direction'] ?? '')));
@@ -669,6 +777,11 @@ function handleApiRequest(
                 return ['status' => 400, 'data' => ['error' => 'Ngày ghi nợ không hợp lệ (YYYY-MM-DD HH:mm:ss).']];
             }
 
+            $dueDateRaw = trim((string) ($body['due_date'] ?? ''));
+            if ($dueDateRaw !== '' && preg_match($dayRe, $dueDateRaw) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Ngày hẹn trả không hợp lệ (YYYY-MM-DD).']];
+            }
+
             $created = $db->createDebt([
                 'direction' => $direction,
                 'person_name' => $personName,
@@ -676,6 +789,7 @@ function handleApiRequest(
                 'reason' => $reason,
                 'note' => mb_substr(trim((string) ($body['note'] ?? '')), 0, 500, 'UTF-8'),
                 'debt_date' => $debtDate,
+                'due_date' => $dueDateRaw !== '' ? $dueDateRaw : null,
             ]);
 
             $notifSent = false;
@@ -759,14 +873,30 @@ function handleApiRequest(
                 return ['status' => 400, 'data' => ['error' => 'Thời gian trả nợ không hợp lệ (YYYY-MM-DD HH:mm:ss).']];
             }
 
+            $linkedTxId = null;
+            if (isset($body['transaction_id']) && $body['transaction_id'] !== '' && $body['transaction_id'] !== null) {
+                $parsedTxId = (int) $body['transaction_id'];
+                if ($parsedTxId <= 0) {
+                    return ['status' => 400, 'data' => ['error' => 'Mã giao dịch liên kết không hợp lệ.']];
+                }
+                $linkedTxId = $parsedTxId;
+            }
+
             $res = $db->addDebtPayment($debtId, [
                 'amount' => $amount,
                 'paid_at' => $paidAt,
                 'note' => mb_substr(trim((string) ($body['note'] ?? '')), 0, 300, 'UTF-8'),
+                'transaction_id' => $linkedTxId,
             ]);
 
             if ($res['error'] === 'not_found') {
                 return ['status' => 404, 'data' => ['error' => 'Không tìm thấy khoản nợ.']];
+            }
+            if ($res['error'] === 'tx_not_found') {
+                return ['status' => 404, 'data' => ['error' => 'Không tìm thấy giao dịch cần gắn vào khoản nợ.']];
+            }
+            if ($res['error'] === 'tx_already_linked') {
+                return ['status' => 409, 'data' => ['error' => 'Giao dịch này đã được gắn vào khoản nợ này rồi.']];
             }
             if ($res['error'] === 'already_settled') {
                 return ['status' => 409, 'data' => ['error' => 'Khoản nợ này đã được tất toán xong.']];
@@ -873,6 +1003,13 @@ function handleApiRequest(
                         return ['status' => 400, 'data' => ['error' => 'Ngày ghi nợ không hợp lệ.']];
                     }
                     $updates['debt_date'] = $dt;
+                }
+                if (array_key_exists('due_date', $body)) {
+                    $dueDateRaw = trim((string) ($body['due_date'] ?? ''));
+                    if ($dueDateRaw !== '' && preg_match($dayRe, $dueDateRaw) !== 1) {
+                        return ['status' => 400, 'data' => ['error' => 'Ngày hẹn trả không hợp lệ (YYYY-MM-DD).']];
+                    }
+                    $updates['due_date'] = $dueDateRaw !== '' ? $dueDateRaw : null;
                 }
 
                 $res = $db->updateDebt($id, $updates, $formatNow());

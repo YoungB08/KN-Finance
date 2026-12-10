@@ -59,6 +59,7 @@ const els = {
   debtAmountInput: document.getElementById('debtAmountInput'),
   debtQuickAmountBtns: Array.from(document.querySelectorAll('[data-debt-amount]')),
   debtReasonInput: document.getElementById('debtReasonInput'),
+  debtDueDateInput: document.getElementById('debtDueDateInput'),
   debtNoteInput: document.getElementById('debtNoteInput'),
   debtFormError: document.getElementById('debtFormError'),
 
@@ -306,6 +307,23 @@ function renderDebtList() {
     identity.appendChild(
       createEl('span', `badge-status ${isSettled ? 'badge-in' : 'badge-warn'}`, isSettled ? 'ĐÃ TẤT TOÁN' : 'ĐANG NỢ')
     );
+    if (!isSettled && debt.due_date) {
+      if (debt.due_status === 'overdue') {
+        const overdueDays = Math.abs(Number(debt.days_until_due) || 0);
+        identity.appendChild(
+          createEl('span', 'badge-status badge-out', `QUÁ HẠN ${overdueDays} NGÀY`)
+        );
+      } else if (debt.due_status === 'due_soon') {
+        const leftDays = Number(debt.days_until_due) || 0;
+        identity.appendChild(
+          createEl('span', 'badge-status badge-warn', leftDays === 0 ? 'HẠN HÔM NAY' : `CÒN ${leftDays} NGÀY`)
+        );
+      } else {
+        identity.appendChild(
+          createEl('span', 'badge-status badge-neutral font-metric', `Hẹn ${formatDisplayDate(debt.due_date)}`)
+        );
+      }
+    }
     identity.appendChild(createEl('strong', 'debt-person', debt.person_name));
 
     const dateEl = createEl('span', 'debt-date font-metric', formatDisplayDate(debt.debt_date));
@@ -440,6 +458,7 @@ function openDebtModal(debt) {
     els.debtAmountInput.value = vndFormatter.format(debt.amount || 0);
     els.debtDateInput.value = toDatetimeLocal(debt.debt_date);
     els.debtReasonInput.value = debt.reason || '';
+    if (els.debtDueDateInput) els.debtDueDateInput.value = debt.due_date || '';
     els.debtNoteInput.value = debt.note || '';
     els.deleteDebtBtn.classList.remove('hidden');
     els.saveDebtBtn.textContent = 'Cập nhật';
@@ -452,6 +471,7 @@ function openDebtModal(debt) {
     els.debtAmountInput.value = '';
     els.debtDateInput.value = nowDatetimeLocal();
     els.debtReasonInput.value = '';
+    if (els.debtDueDateInput) els.debtDueDateInput.value = '';
     els.debtNoteInput.value = '';
     els.deleteDebtBtn.classList.add('hidden');
     els.saveDebtBtn.textContent = 'Lưu khoản nợ';
@@ -470,6 +490,7 @@ async function handleSaveDebt(e) {
   const personName = els.debtPersonInput.value.trim();
   const amount = parseVndInput(els.debtAmountInput.value);
   const debtDate = els.debtDateInput.value.trim();
+  const dueDate = els.debtDueDateInput ? els.debtDueDateInput.value.trim() : '';
   const reason = els.debtReasonInput.value.trim();
   const note = els.debtNoteInput.value.trim();
 
@@ -496,6 +517,7 @@ async function handleSaveDebt(e) {
       person_name: personName,
       amount,
       debt_date: debtDate,
+      due_date: dueDate || null,
       reason,
       note,
     };
@@ -607,6 +629,7 @@ function renderPaymentModalContent(debt) {
     const info = createEl('div', 'debt-history-info');
     info.appendChild(createEl('strong', 'font-metric text-in', `+${formatVnd(p.amount)}`));
     const metaParts = [formatDisplayDate(p.paid_at)];
+    if (p.transaction_id) metaParts.push(`GD #${p.transaction_id}`);
     if (p.note) metaParts.push(p.note);
     info.appendChild(createEl('span', 'debt-history-meta', metaParts.join(' · ')));
 

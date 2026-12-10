@@ -226,15 +226,26 @@ header('Referrer-Policy: same-origin');
             </div>
           </div>
 
-          <div class="field">
-            <label for="debtReasonInput" class="field-label">Lý do / Nội dung nợ</label>
-            <input
-              type="text"
-              id="debtReasonInput"
-              class="input-glass"
-              placeholder="VD: Ứng tiền ăn tối, mượn đóng tiền nhà..."
-              maxlength="240"
-            />
+          <div class="form-row-2">
+            <div class="field">
+              <label for="debtReasonInput" class="field-label">Lý do / Nội dung nợ</label>
+              <input
+                type="text"
+                id="debtReasonInput"
+                class="input-glass"
+                placeholder="VD: Ứng tiền ăn tối, mượn đóng tiền nhà..."
+                maxlength="240"
+              />
+            </div>
+
+            <div class="field">
+              <label for="debtDueDateInput" class="field-label">Ngày hẹn trả (nhắc OneSignal)</label>
+              <input
+                type="date"
+                id="debtDueDateInput"
+                class="input-glass font-metric"
+              />
+            </div>
           </div>
 
           <div class="field">

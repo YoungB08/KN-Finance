@@ -36,6 +36,7 @@ const els = {
   sepayStatusDot: document.getElementById('sepayStatusDot'),
   notifyToggleBtn: document.getElementById('notifyToggleBtn'),
   notifyBtnLabel: document.getElementById('notifyBtnLabel'),
+  openRulesBtn: document.getElementById('openRulesBtn'),
   openAddBtn: document.getElementById('openAddBtn'),
 
   globalErrorBanner: document.getElementById('globalErrorBanner'),
@@ -85,6 +86,10 @@ const els = {
   txReasonInput: document.getElementById('txReasonInput'),
   txCategorySelect: document.getElementById('txCategorySelect'),
   txNoteInput: document.getElementById('txNoteInput'),
+  txExcludeStatsInput: document.getElementById('txExcludeStatsInput'),
+  linkDebtBox: document.getElementById('linkDebtBox'),
+  linkDebtSelect: document.getElementById('linkDebtSelect'),
+  linkDebtBtn: document.getElementById('linkDebtBtn'),
   txFormError: document.getElementById('txFormError'),
   manualFieldsGroup: document.getElementById('manualFieldsGroup'),
   sepayReadonlyCard: document.getElementById('sepayReadonlyCard'),
@@ -110,6 +115,21 @@ const els = {
   syncResultBox: document.getElementById('syncResultBox'),
   syncFormError: document.getElementById('syncFormError'),
   syncPresetBtns: Array.from(document.querySelectorAll('[data-sync-preset]')),
+
+  rulesDialog: document.getElementById('rulesDialog'),
+  closeRulesDialogBtn: document.getElementById('closeRulesDialogBtn'),
+  closeRulesFooterBtn: document.getElementById('closeRulesFooterBtn'),
+  ruleForm: document.getElementById('ruleForm'),
+  ruleKeywordInput: document.getElementById('ruleKeywordInput'),
+  ruleTypeSelect: document.getElementById('ruleTypeSelect'),
+  ruleCategorySelect: document.getElementById('ruleCategorySelect'),
+  ruleReasonInput: document.getElementById('ruleReasonInput'),
+  ruleExcludeInput: document.getElementById('ruleExcludeInput'),
+  ruleFormError: document.getElementById('ruleFormError'),
+  saveRuleBtn: document.getElementById('saveRuleBtn'),
+  applyRulesBtn: document.getElementById('applyRulesBtn'),
+  rulesCountBadge: document.getElementById('rulesCountBadge'),
+  rulesList: document.getElementById('rulesList'),
 
   toastRegion: document.getElementById('toastRegion'),
 };
@@ -281,12 +301,15 @@ function populateCategories() {
     ? state.health.categories
     : ['Ăn uống', 'Di chuyển', 'Hóa đơn', 'Mua sắm', 'Nhà cửa', 'Giải trí', 'Sức khỏe', 'Thu nhập', 'Khác'];
 
-  els.txCategorySelect.replaceChildren();
-  for (const cat of categories) {
-    const opt = document.createElement('option');
-    opt.value = cat;
-    opt.textContent = cat;
-    els.txCategorySelect.appendChild(opt);
+  const targets = [els.txCategorySelect, els.ruleCategorySelect].filter(Boolean);
+  for (const select of targets) {
+    select.replaceChildren();
+    for (const cat of categories) {
+      const opt = document.createElement('option');
+      opt.value = cat;
+      opt.textContent = cat;
+      select.appendChild(opt);
+    }
   }
 }
 
@@ -496,6 +519,7 @@ function renderScopeSummary() {
   let totalIn = 0;
   let totalOut = 0;
   for (const tx of state.transactions) {
+    if (tx.exclude_from_stats) continue;
     if (tx.transfer_type === 'in') totalIn += tx.amount;
     else totalOut += tx.amount;
   }
@@ -544,7 +568,11 @@ function renderTransactions() {
 
   for (const tx of state.transactions) {
     const isUnannotated = !tx.reason || !tx.reason.trim();
-    const card = createEl('article', `tx-card${isUnannotated ? ' unannotated' : ''}`);
+    const isExcluded = Boolean(tx.exclude_from_stats);
+    const card = createEl(
+      'article',
+      `tx-card${isUnannotated ? ' unannotated' : ''}${isExcluded ? ' is-excluded' : ''}`,
+    );
 
     const top = createEl('div', 'tx-top');
     const reasonWrap = createEl('div', 'tx-reason-wrap');
@@ -587,6 +615,9 @@ function renderTransactions() {
     const tags = createEl('div', 'tx-tags');
 
     tags.appendChild(createEl('span', 'badge-status badge-neutral', tx.category || 'Khác'));
+    if (isExcluded) {
+      tags.appendChild(createEl('span', 'badge-status badge-warn', 'KHÔNG TÍNH THU/CHI'));
+    }
     tags.appendChild(
       createEl(
         'span',
@@ -838,7 +869,50 @@ function setTransferTypeToggle(type) {
   }
 }
 
+let activeEditingTx = null;
+let openDebtsCache = [];
+
+async function loadOpenDebtsForLink(tx) {
+  if (!els.linkDebtBox || !els.linkDebtSelect) return;
+  els.linkDebtBox.classList.remove('hidden');
+  els.linkDebtSelect.replaceChildren();
+  const loadingOpt = document.createElement('option');
+  loadingOpt.value = '';
+  loadingOpt.textContent = 'Đang tải danh sách khoản nợ đang mở...';
+  els.linkDebtSelect.appendChild(loadingOpt);
+
+  try {
+    const res = await apiRequest('/debts', { params: { status: 'open' } });
+    openDebtsCache = res.items || [];
+    els.linkDebtSelect.replaceChildren();
+    const defaultOpt = document.createElement('option');
+    defaultOpt.value = '';
+    defaultOpt.textContent = openDebtsCache.length
+      ? '-- Chọn khoản nợ để ghi nhận trả --'
+      : 'Không có khoản nợ nào đang mở';
+    els.linkDebtSelect.appendChild(defaultOpt);
+
+    for (const d of openDebtsCache) {
+      const dirLabel = d.direction === 'receivable' ? 'Phải thu' : 'Phải trả';
+      const opt = document.createElement('option');
+      opt.value = String(d.id);
+      opt.textContent = `[${dirLabel}] ${d.person_name} — còn ${formatVnd(d.remaining_amount)}`;
+      els.linkDebtSelect.appendChild(opt);
+    }
+    if (els.linkDebtBtn) {
+      els.linkDebtBtn.disabled = openDebtsCache.length === 0;
+    }
+  } catch {
+    els.linkDebtSelect.replaceChildren();
+    const errOpt = document.createElement('option');
+    errOpt.value = '';
+    errOpt.textContent = 'Không tải được sổ nợ';
+    els.linkDebtSelect.appendChild(errOpt);
+  }
+}
+
 function openAddDialog() {
+  activeEditingTx = null;
   els.txForm.reset();
   els.txFormError.classList.add('hidden');
   els.txIdInput.value = '';
@@ -848,6 +922,8 @@ function openAddDialog() {
   els.manualFieldsGroup.classList.remove('hidden');
   els.sepayReadonlyCard.classList.add('hidden');
   els.deleteTxBtn.classList.add('hidden');
+  if (els.txExcludeStatsInput) els.txExcludeStatsInput.checked = false;
+  if (els.linkDebtBox) els.linkDebtBox.classList.add('hidden');
   els.saveTxBtn.textContent = 'Lưu giao dịch';
 
   setTransferTypeToggle('out');
@@ -863,6 +939,7 @@ function openAddDialog() {
 }
 
 function openEditDialog(tx) {
+  activeEditingTx = tx;
   els.txForm.reset();
   els.txFormError.classList.add('hidden');
   els.txIdInput.value = String(tx.id);
@@ -870,6 +947,10 @@ function openEditDialog(tx) {
   els.txReasonInput.value = tx.reason || '';
   els.txCategorySelect.value = tx.category || 'Khác';
   els.txNoteInput.value = tx.note || '';
+  if (els.txExcludeStatsInput) {
+    els.txExcludeStatsInput.checked = Boolean(tx.exclude_from_stats);
+  }
+  loadOpenDebtsForLink(tx);
 
   if (tx.source === 'sepay') {
     els.txDialogTitle.textContent = 'Cập nhật lý do giao dịch SePay';
@@ -1050,6 +1131,7 @@ function bindEvents() {
     const reason = els.txReasonInput.value.trim();
     const category = els.txCategorySelect.value;
     const note = els.txNoteInput.value.trim();
+    const excludeFromStats = els.txExcludeStatsInput ? els.txExcludeStatsInput.checked : false;
 
     if (!reason) {
       els.txFormError.textContent = 'Vui lòng nhập lý do chi tiêu / nguồn thu.';
@@ -1063,7 +1145,7 @@ function bindEvents() {
       if (id && source === 'sepay') {
         await apiRequest(`/transactions/${id}`, {
           method: 'PATCH',
-          body: { reason, category, note },
+          body: { reason, category, note, exclude_from_stats: excludeFromStats },
         });
         showToast('Đã cập nhật lý do chi tiêu cho giao dịch SePay.');
       } else {
@@ -1081,6 +1163,7 @@ function bindEvents() {
           reason,
           category,
           note,
+          exclude_from_stats: excludeFromStats,
         };
 
         if (id) {
@@ -1197,6 +1280,178 @@ function bindEvents() {
       els.runSyncBtn.textContent = 'Bắt đầu đồng bộ';
     }
   });
+
+  // Link current editing transaction to an open debt payment
+  els.linkDebtBtn?.addEventListener('click', async () => {
+    if (!activeEditingTx) return;
+    const debtId = Number(els.linkDebtSelect?.value || 0);
+    if (!debtId) {
+      showToast('Hãy chọn một khoản nợ đang mở trước.', 'error');
+      return;
+    }
+    const debt = openDebtsCache.find((d) => d.id === debtId);
+    if (!debt) return;
+
+    const payAmount = Math.min(activeEditingTx.amount, debt.remaining_amount);
+    if (!window.confirm(`Ghi nhận đợt trả ${formatVnd(payAmount)} cho khoản nợ "${debt.person_name}" từ giao dịch này?`)) {
+      return;
+    }
+
+    els.linkDebtBtn.disabled = true;
+    try {
+      await apiRequest(`/debts/${debtId}/payments`, {
+        method: 'POST',
+        body: {
+          amount: payAmount,
+          paid_at: activeEditingTx.transaction_date,
+          note: `Gắn từ GD #${activeEditingTx.id}${activeEditingTx.reason ? ' · ' + activeEditingTx.reason : ''}`.slice(0, 300),
+          transaction_id: activeEditingTx.id,
+        },
+      });
+      showToast(`Đã gắn giao dịch vào khoản nợ của ${debt.person_name} (${formatVnd(payAmount)}).`);
+      await loadOpenDebtsForLink(activeEditingTx);
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      els.linkDebtBtn.disabled = false;
+    }
+  });
+
+  // Auto-categorization Rules Dialog
+  els.openRulesBtn?.addEventListener('click', () => openRulesDialog());
+  els.closeRulesDialogBtn?.addEventListener('click', () => els.rulesDialog?.close());
+  els.closeRulesFooterBtn?.addEventListener('click', () => els.rulesDialog?.close());
+
+  els.ruleForm?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    els.ruleFormError.classList.add('hidden');
+    const keyword = els.ruleKeywordInput.value.trim();
+    if (!keyword) {
+      els.ruleFormError.textContent = 'Vui lòng nhập từ khóa (VD: GRAB|XANHSM hoặc TPBANK).';
+      els.ruleFormError.classList.remove('hidden');
+      els.ruleKeywordInput.focus();
+      return;
+    }
+
+    els.saveRuleBtn.disabled = true;
+    try {
+      await apiRequest('/rules', {
+        method: 'POST',
+        body: {
+          keyword,
+          transfer_type: els.ruleTypeSelect.value,
+          category: els.ruleCategorySelect.value,
+          default_reason: els.ruleReasonInput.value.trim(),
+          exclude_from_stats: els.ruleExcludeInput.checked,
+        },
+      });
+      els.ruleForm.reset();
+      showToast('Đã thêm quy tắc tự động phân loại.');
+      await loadRulesList();
+    } catch (err) {
+      els.ruleFormError.textContent = err.message;
+      els.ruleFormError.classList.remove('hidden');
+    } finally {
+      els.saveRuleBtn.disabled = false;
+    }
+  });
+
+  els.applyRulesBtn?.addEventListener('click', async () => {
+    els.applyRulesBtn.disabled = true;
+    try {
+      const res = await apiRequest('/rules/apply', { method: 'POST', body: {} });
+      showToast(
+        res.updated > 0
+          ? `Đã tự động phân loại ${res.updated} giao dịch chưa gắn lý do.`
+          : 'Không có giao dịch chưa gắn lý do nào khớp quy tắc hiện tại.',
+      );
+      if (res.updated > 0) {
+        await loadMonthAndTransactions({ silent: true });
+      }
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      els.applyRulesBtn.disabled = false;
+    }
+  });
+}
+
+async function openRulesDialog() {
+  if (!els.rulesDialog) return;
+  els.ruleFormError.classList.add('hidden');
+  els.rulesDialog.showModal();
+  await loadRulesList();
+}
+
+async function loadRulesList() {
+  if (!els.rulesList) return;
+  els.rulesList.replaceChildren(createEl('p', 'section-subtitle', 'Đang tải quy tắc...'));
+  try {
+    const res = await apiRequest('/rules');
+    const items = res.items || [];
+    els.rulesCountBadge.textContent = `${items.length} quy tắc`;
+    els.rulesList.replaceChildren();
+
+    if (!items.length) {
+      els.rulesList.appendChild(
+        createEl('p', 'section-subtitle', 'Chưa có quy tắc nào. VD: thêm từ khóa GRAB|XANHSM → Di chuyển, hoặc TPBANK → Không tính thu/chi.'),
+      );
+      return;
+    }
+
+    const dirLabels = { all: 'Tất cả', out: 'Tiền ra', in: 'Tiền vào' };
+    for (const rule of items) {
+      const row = createEl('div', `rule-item${rule.active ? '' : ' is-inactive'}`);
+      const info = createEl('div', 'rule-info');
+      const head = createEl('div', 'rule-head');
+      head.appendChild(createEl('code', 'font-metric rule-keyword', rule.keyword));
+      head.appendChild(createEl('span', 'badge-status badge-neutral', rule.category));
+      head.appendChild(createEl('span', 'badge-status badge-neutral', dirLabels[rule.transfer_type] || 'Tất cả'));
+      if (rule.exclude_from_stats) {
+        head.appendChild(createEl('span', 'badge-status badge-warn', 'KHÔNG TÍNH THU/CHI'));
+      }
+      info.appendChild(head);
+      if (rule.default_reason) {
+        info.appendChild(createEl('p', 'rule-reason', `Lý do tự điền: ${rule.default_reason}`));
+      }
+
+      const actions = createEl('div', 'rule-actions');
+      const toggleBtn = createEl('button', 'btn-ghost btn-sm', rule.active ? 'Đang bật' : 'Đã tắt');
+      toggleBtn.type = 'button';
+      toggleBtn.addEventListener('click', async () => {
+        toggleBtn.disabled = true;
+        try {
+          await apiRequest(`/rules/${rule.id}`, {
+            method: 'PATCH',
+            body: { active: !rule.active },
+          });
+          await loadRulesList();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+
+      const delBtn = createEl('button', 'btn-danger-ghost btn-sm', 'Xóa');
+      delBtn.type = 'button';
+      delBtn.addEventListener('click', async () => {
+        if (!window.confirm(`Xóa quy tắc "${rule.keyword}"?`)) return;
+        delBtn.disabled = true;
+        try {
+          await apiRequest(`/rules/${rule.id}`, { method: 'DELETE' });
+          showToast('Đã xóa quy tắc.');
+          await loadRulesList();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+
+      actions.append(toggleBtn, delBtn);
+      row.append(info, actions);
+      els.rulesList.appendChild(row);
+    }
+  } catch (err) {
+    els.rulesList.replaceChildren(createEl('p', 'form-error', err.message));
+  }
 }
 
 let oneSignalReadyInstance = null;

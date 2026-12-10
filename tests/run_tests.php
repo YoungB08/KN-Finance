@@ -846,5 +846,189 @@ runTest('AI endpoints fail closed without key and support analyze & chat with an
     assertSameValue(true, str_contains($chat['data']['reply'], 'Đánh giá'), 'Chat reply returned');
 });
 
+// Phase 1 Test A: exclude_from_stats removes internal transfers from month totals
+runTest('Phase 1: exclude_from_stats excludes internal transfers from calendar totals', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig();
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', 'test', 0, 0);
+
+    $t1 = handleApiRequest('POST', '/transactions', [], [
+        'transfer_type' => 'out',
+        'amount' => 100000,
+        'transaction_date' => '2026-12-10 09:00:00',
+        'reason' => 'Ăn sáng',
+        'category' => 'Ăn uống',
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $t1['status'], 'Normal tx created');
+
+    $t2 = handleApiRequest('POST', '/transactions', [], [
+        'transfer_type' => 'out',
+        'amount' => 5000000,
+        'transaction_date' => '2026-12-10 10:00:00',
+        'reason' => 'Chuyển sang TK tiết kiệm TPBank',
+        'category' => 'Chuyển khoản',
+        'exclude_from_stats' => true,
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $t2['status'], 'Excluded tx created');
+    assertSameValue(1, $t2['data']['item']['exclude_from_stats'], 'Flag saved as 1');
+
+    $cal = handleApiRequest('GET', '/calendar', ['month' => '2026-12'], [], $config, $db, $sepayClient);
+    assertSameValue(200, $cal['status'], 'Calendar ok');
+    assertSameValue(100000, $cal['data']['totals']['total_out'], 'Excluded tx not counted in total_out');
+    assertSameValue(1, $cal['data']['totals']['excluded_count'], 'Excluded count tracked');
+    assertSameValue(2, $cal['data']['totals']['total_count'], 'Total tx count still 2');
+
+    // Toggle exclude off via PATCH
+    $patch = handleApiRequest('PATCH', '/transactions/' . $t2['data']['item']['id'], [], [
+        'exclude_from_stats' => false,
+    ], $config, $db, $sepayClient);
+    assertSameValue(200, $patch['status'], 'Patch exclude ok');
+    assertSameValue(0, $patch['data']['item']['exclude_from_stats'], 'Flag toggled to 0');
+
+    $cal2 = handleApiRequest('GET', '/calendar', ['month' => '2026-12'], [], $config, $db, $sepayClient);
+    assertSameValue(5100000, $cal2['data']['totals']['total_out'], 'Now counted in total_out');
+});
+
+// Phase 1 Test B: category_rules auto-categorize on SePay insert & retroactive apply
+runTest('Phase 1: category_rules auto-categorize new SePay tx and apply retroactively', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig();
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', 'test', 0, 0);
+
+    // Pre-existing unannotated transaction before rule exists
+    $db->insertSepayTransactions([
+        [
+            'sepay_id' => 'sp-old-1',
+            'bank_account_id' => 'mb-1',
+            'bank_brand_name' => 'MBBank',
+            'account_last4' => '1108',
+            'transfer_type' => 'out',
+            'amount' => 45000,
+            'transaction_date' => '2026-12-09 08:00:00',
+            'tx_day' => '2026-12-09',
+            'transaction_content' => 'THANH TOAN GRAB BIKE',
+        ],
+    ]);
+
+    // Create 2 rules
+    $r1 = handleApiRequest('POST', '/rules', [], [
+        'keyword' => 'GRAB|XANHSM',
+        'transfer_type' => 'out',
+        'category' => 'Di chuyển',
+        'default_reason' => 'Đặt xe công nghệ',
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $r1['status'], 'Rule 1 created');
+
+    $r2 = handleApiRequest('POST', '/rules', [], [
+        'keyword' => 'TPBANK',
+        'transfer_type' => 'out',
+        'category' => 'Chuyển khoản',
+        'default_reason' => 'Chuyển quỹ tiết kiệm TPBank',
+        'exclude_from_stats' => true,
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $r2['status'], 'Rule 2 created');
+
+    // Retroactive apply to existing unannotated tx
+    $apply = handleApiRequest('POST', '/rules/apply', [], [], $config, $db, $sepayClient);
+    assertSameValue(200, $apply['status'], 'Rules apply ok');
+    assertSameValue(1, $apply['data']['updated'], '1 existing tx updated');
+
+    // New SePay insert should auto-apply rule 2
+    $ins = $db->insertSepayTransactions([
+        [
+            'sepay_id' => 'sp-new-2',
+            'bank_account_id' => 'mb-1',
+            'bank_brand_name' => 'MBBank',
+            'account_last4' => '1108',
+            'transfer_type' => 'out',
+            'amount' => 2000000,
+            'transaction_date' => '2026-12-10 10:00:00',
+            'tx_day' => '2026-12-10',
+            'transaction_content' => 'CK SANG TPBANK TIET KIEM',
+        ],
+    ]);
+    assertSameValue(1, $ins['inserted'], '1 new tx inserted');
+    assertSameValue(1, $ins['auto_categorized'], '1 new tx auto-categorized');
+
+    $txs = $db->listTransactions(['month' => '2026-12']);
+    assertSameValue('Chuyển quỹ tiết kiệm TPBank', $txs[0]['reason'], 'Reason auto-filled');
+    assertSameValue(1, $txs[0]['exclude_from_stats'], 'Exclude auto-flagged');
+    assertSameValue('Di chuyển', $txs[1]['category'], 'Retroactive category applied');
+});
+
+// Phase 1 Test C: Debt due_date reminder + linking debt_payment to transaction_id
+runTest('Phase 1: Debt due_date cron reminder and transaction_id link with dedupe', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig([
+        'onesignal_app_id' => 'os-app',
+        'onesignal_rest_api_key' => 'os-key',
+        'has_onesignal_config' => true,
+        'has_sepay_api_key' => false,
+        'app_public_url' => 'https://knf.example.com',
+    ]);
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', '', 0, 0);
+
+    // Create a debt due in 2 days (today = 2026-12-10)
+    $dRes = handleApiRequest('POST', '/debts', [], [
+        'direction' => 'receivable',
+        'person_name' => 'Minh Anh',
+        'amount' => 500000,
+        'debt_date' => '2026-12-01 10:00:00',
+        'due_date' => '2026-12-12',
+        'reason' => 'Ứng tiền ăn tối',
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $dRes['status'], 'Debt with due_date created');
+    assertSameValue('2026-12-12', $dRes['data']['item']['due_date'], 'due_date persisted');
+    $debtId = $dRes['data']['item']['id'];
+
+    // Create a transaction to link as partial payment
+    $txRes = handleApiRequest('POST', '/transactions', [], [
+        'transfer_type' => 'in',
+        'amount' => 200000,
+        'transaction_date' => '2026-12-10 11:00:00',
+        'reason' => 'Minh Anh trả đợt 1',
+        'category' => 'Thu nhập',
+    ], $config, $db, $sepayClient);
+    $txId = $txRes['data']['item']['id'];
+
+    $payRes = handleApiRequest('POST', "/debts/{$debtId}/payments", [], [
+        'amount' => 200000,
+        'paid_at' => '2026-12-10 11:00:00',
+        'note' => 'Trả đợt 1',
+        'transaction_id' => $txId,
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $payRes['status'], 'Linked payment created');
+    assertSameValue($txId, $payRes['data']['payment']['transaction_id'], 'transaction_id saved');
+
+    // Duplicate link of same transaction to same debt must fail 409
+    $dupRes = handleApiRequest('POST', "/debts/{$debtId}/payments", [], [
+        'amount' => 100000,
+        'paid_at' => '2026-12-10 12:00:00',
+        'transaction_id' => $txId,
+    ], $config, $db, $sepayClient);
+    assertSameValue(409, $dupRes['status'], 'Duplicate tx link rejected');
+
+    // Cron debt due reminder fires once per day
+    $pushed = [];
+    $oneSignal = new OneSignalClient(
+        'os-app',
+        'os-key',
+        'https://api.onesignal.com/notifications',
+        function (string $url, array $headers, string $body) use (&$pushed): array {
+            $pushed[] = json_decode($body, true);
+            return ['status' => 200, 'body' => '{"id":"notif-due-1"}'];
+        }
+    );
+    $nowTs = strtotime('2026-12-10 14:00:00');
+    $c1 = runSyncAndRemind($config, $db, $sepayClient, $oneSignal, $nowTs);
+    assertSameValue(true, $c1['debt_due_notified'], 'First cron notifies due debt');
+    assertSameValue(1, count($pushed), '1 push sent');
+
+    // Running again same day does not spam
+    $c2 = runSyncAndRemind($config, $db, $sepayClient, $oneSignal, $nowTs + 3600);
+    assertSameValue(false, $c2['debt_due_notified'], 'Second cron same day skips debt reminder');
+    assertSameValue(1, count($pushed), 'Still 1 push total');
+});
+
 echo "\nSummary: {$passed} passed, {$failed} failed\n";
 exit($failed > 0 ? 1 : 0);

@@ -150,12 +150,50 @@ final class FinanceDb
                 amount INTEGER NOT NULL CHECK (amount > 0),
                 paid_at TEXT NOT NULL,
                 note TEXT NOT NULL DEFAULT '',
+                transaction_id INTEGER,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 FOREIGN KEY (debt_id) REFERENCES debts(id) ON DELETE CASCADE
             );
 
             CREATE INDEX IF NOT EXISTS idx_debt_payments_debt_id ON debt_payments (debt_id, paid_at DESC);
+
+            CREATE TABLE IF NOT EXISTS category_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                keyword TEXT NOT NULL,
+                transfer_type TEXT NOT NULL DEFAULT 'all' CHECK (transfer_type IN ('all', 'in', 'out')),
+                category TEXT NOT NULL DEFAULT 'Khác',
+                default_reason TEXT NOT NULL DEFAULT '',
+                exclude_from_stats INTEGER NOT NULL DEFAULT 0,
+                priority INTEGER NOT NULL DEFAULT 100,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_rules_active_prio ON category_rules (active, priority ASC, id ASC);
         ");
+
+        // Backward-compatible additive migrations for existing production SQLite databases
+        $this->ensureColumn('transactions', 'exclude_from_stats', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('debts', 'due_date', 'TEXT');
+        $this->ensureColumn('debt_payments', 'transaction_id', 'INTEGER');
+
+        $this->pdo->exec("
+            CREATE INDEX IF NOT EXISTS idx_debts_due_date ON debts (due_date);
+            CREATE INDEX IF NOT EXISTS idx_debt_payments_tx_id ON debt_payments (transaction_id);
+        ");
+    }
+
+    private function ensureColumn(string $table, string $column, string $definition): void
+    {
+        $stmt = $this->pdo->query("PRAGMA table_info({$table})");
+        $cols = $stmt ? $stmt->fetchAll() : [];
+        foreach ($cols as $col) {
+            if (($col['name'] ?? '') === $column) {
+                return;
+            }
+        }
+        $this->pdo->exec("ALTER TABLE {$table} ADD COLUMN {$column} {$definition}");
     }
 
     /**
@@ -255,22 +293,27 @@ final class FinanceDb
 
     /**
      * Atomic deduplicated insert via UNIQUE(sepay_id) + INSERT OR IGNORE.
+     * Automatically applies active category_rules to newly inserted rows when reason is empty.
      *
      * @param array<int, array<string, mixed>> $rows
-     * @return array{inserted: int, skipped: int, inserted_rows: array<int, array<string, mixed>>}
+     * @return array{inserted: int, skipped: int, auto_categorized: int, inserted_rows: array<int, array<string, mixed>>}
      */
     public function insertSepayTransactions(array $rows): array
     {
+        $activeRules = $this->listCategoryRules(true);
+
         $stmt = $this->pdo->prepare('
             INSERT OR IGNORE INTO transactions (
                 source, sepay_id, bank_account_id, bank_brand_name, account_last4,
                 transfer_type, amount, accumulated, transaction_date, tx_day,
-                transaction_content, reference_number, payment_code, reason, category, note
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                transaction_content, reference_number, payment_code, reason, category, note,
+                exclude_from_stats
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ');
 
         $inserted = 0;
         $skipped = 0;
+        $autoCategorized = 0;
         $insertedRows = [];
 
         $this->pdo->beginTransaction();
@@ -278,6 +321,26 @@ final class FinanceDb
             foreach ($rows as $row) {
                 $transferType = (string) ($row['transfer_type'] ?? 'out');
                 $defaultCategory = $transferType === 'in' ? 'Thu nhập' : 'Chưa phân loại';
+                $content = (string) ($row['transaction_content'] ?? '');
+                $reason = (string) ($row['reason'] ?? '');
+                $category = (string) ($row['category'] ?? $defaultCategory);
+                $excludeFromStats = !empty($row['exclude_from_stats']) ? 1 : 0;
+                $ruleMatched = false;
+
+                if (trim($reason) === '' && count($activeRules) > 0) {
+                    $matched = self::matchCategoryRule($activeRules, $content, $transferType);
+                    if ($matched !== null) {
+                        $ruleMatched = true;
+                        $category = (string) $matched['category'];
+                        if (trim((string) $matched['default_reason']) !== '') {
+                            $reason = (string) $matched['default_reason'];
+                        }
+                        if (!empty($matched['exclude_from_stats'])) {
+                            $excludeFromStats = 1;
+                        }
+                    }
+                }
+
                 $stmt->execute([
                     'sepay',
                     (string) ($row['sepay_id'] ?? ''),
@@ -289,15 +352,22 @@ final class FinanceDb
                     isset($row['accumulated']) ? (int) $row['accumulated'] : null,
                     (string) ($row['transaction_date'] ?? ''),
                     (string) ($row['tx_day'] ?? ''),
-                    (string) ($row['transaction_content'] ?? ''),
+                    $content,
                     (string) ($row['reference_number'] ?? ''),
                     (string) ($row['payment_code'] ?? ''),
-                    (string) ($row['reason'] ?? ''),
-                    (string) ($row['category'] ?? $defaultCategory),
+                    $reason,
+                    $category,
                     (string) ($row['note'] ?? ''),
+                    $excludeFromStats,
                 ]);
                 if ($stmt->rowCount() > 0) {
                     $inserted += 1;
+                    if ($ruleMatched) {
+                        $autoCategorized += 1;
+                    }
+                    $row['reason'] = $reason;
+                    $row['category'] = $category;
+                    $row['exclude_from_stats'] = $excludeFromStats;
                     $insertedRows[] = $row;
                 } else {
                     $skipped += 1;
@@ -311,7 +381,12 @@ final class FinanceDb
             throw $e;
         }
 
-        return ['inserted' => $inserted, 'skipped' => $skipped, 'inserted_rows' => $insertedRows];
+        return [
+            'inserted' => $inserted,
+            'skipped' => $skipped,
+            'auto_categorized' => $autoCategorized,
+            'inserted_rows' => $insertedRows,
+        ];
     }
 
     /**
@@ -325,8 +400,9 @@ final class FinanceDb
             INSERT INTO transactions (
                 source, sepay_id, bank_account_id, bank_brand_name, account_last4,
                 transfer_type, amount, accumulated, transaction_date, tx_day,
-                transaction_content, reference_number, payment_code, reason, category, note
-            ) VALUES ('manual', NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, '', '', ?, ?, ?)
+                transaction_content, reference_number, payment_code, reason, category, note,
+                exclude_from_stats
+            ) VALUES ('manual', NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, '', '', ?, ?, ?, ?)
         ");
 
         $transferType = (string) $data['transfer_type'];
@@ -342,6 +418,7 @@ final class FinanceDb
             (string) $data['reason'],
             (string) ($data['category'] ?? ($transferType === 'in' ? 'Thu nhập' : 'Khác')),
             (string) ($data['note'] ?? ''),
+            !empty($data['exclude_from_stats']) ? 1 : 0,
         ]);
 
         return $this->getTransactionById((int) $this->pdo->lastInsertId());
@@ -356,7 +433,7 @@ final class FinanceDb
             SELECT id, source, sepay_id, bank_account_id, bank_brand_name, account_last4,
                    transfer_type, amount, accumulated, transaction_date, tx_day,
                    transaction_content, reference_number, payment_code, reason, category, note,
-                   created_at, updated_at
+                   exclude_from_stats, created_at, updated_at
             FROM transactions
             WHERE id = ?
         ');
@@ -376,16 +453,21 @@ final class FinanceDb
             return null;
         }
 
+        $nextExclude = array_key_exists('exclude_from_stats', $updates)
+            ? (!empty($updates['exclude_from_stats']) ? 1 : 0)
+            : (int) ($existing['exclude_from_stats'] ?? 0);
+
         if ($existing['source'] === 'sepay') {
             $stmt = $this->pdo->prepare("
                 UPDATE transactions
-                SET reason = ?, category = ?, note = ?, updated_at = datetime('now')
+                SET reason = ?, category = ?, note = ?, exclude_from_stats = ?, updated_at = datetime('now')
                 WHERE id = ?
             ");
             $stmt->execute([
                 array_key_exists('reason', $updates) ? (string) $updates['reason'] : (string) $existing['reason'],
                 array_key_exists('category', $updates) ? (string) $updates['category'] : (string) $existing['category'],
                 array_key_exists('note', $updates) ? (string) $updates['note'] : (string) $existing['note'],
+                $nextExclude,
                 $id,
             ]);
         } else {
@@ -398,7 +480,7 @@ final class FinanceDb
                 UPDATE transactions
                 SET transfer_type = ?, amount = ?, transaction_date = ?, tx_day = ?,
                     transaction_content = ?, bank_brand_name = ?, reason = ?,
-                    category = ?, note = ?, updated_at = datetime('now')
+                    category = ?, note = ?, exclude_from_stats = ?, updated_at = datetime('now')
                 WHERE id = ?
             ");
             $stmt->execute([
@@ -411,6 +493,7 @@ final class FinanceDb
                 array_key_exists('reason', $updates) ? (string) $updates['reason'] : (string) $existing['reason'],
                 array_key_exists('category', $updates) ? (string) $updates['category'] : (string) $existing['category'],
                 array_key_exists('note', $updates) ? (string) $updates['note'] : (string) $existing['note'],
+                $nextExclude,
                 $id,
             ]);
         }
@@ -454,10 +537,10 @@ final class FinanceDb
         $daysStmt = $this->pdo->prepare("
             SELECT
                 tx_day AS day,
-                COALESCE(SUM(CASE WHEN transfer_type = 'in' THEN amount ELSE 0 END), 0) AS total_in,
-                COALESCE(SUM(CASE WHEN transfer_type = 'out' THEN amount ELSE 0 END), 0) AS total_out,
-                SUM(CASE WHEN transfer_type = 'in' THEN 1 ELSE 0 END) AS count_in,
-                SUM(CASE WHEN transfer_type = 'out' THEN 1 ELSE 0 END) AS count_out,
+                COALESCE(SUM(CASE WHEN transfer_type = 'in' AND exclude_from_stats = 0 THEN amount ELSE 0 END), 0) AS total_in,
+                COALESCE(SUM(CASE WHEN transfer_type = 'out' AND exclude_from_stats = 0 THEN amount ELSE 0 END), 0) AS total_out,
+                SUM(CASE WHEN transfer_type = 'in' AND exclude_from_stats = 0 THEN 1 ELSE 0 END) AS count_in,
+                SUM(CASE WHEN transfer_type = 'out' AND exclude_from_stats = 0 THEN 1 ELSE 0 END) AS count_out,
                 SUM(CASE WHEN TRIM(reason) = '' THEN 1 ELSE 0 END) AS unannotated_count
             FROM transactions
             WHERE tx_day LIKE ?{$bankClause}
@@ -482,11 +565,12 @@ final class FinanceDb
 
         $totalsStmt = $this->pdo->prepare("
             SELECT
-                COALESCE(SUM(CASE WHEN transfer_type = 'in' THEN amount ELSE 0 END), 0) AS total_in,
-                COALESCE(SUM(CASE WHEN transfer_type = 'out' THEN amount ELSE 0 END), 0) AS total_out,
-                SUM(CASE WHEN transfer_type = 'in' THEN 1 ELSE 0 END) AS count_in,
-                SUM(CASE WHEN transfer_type = 'out' THEN 1 ELSE 0 END) AS count_out,
+                COALESCE(SUM(CASE WHEN transfer_type = 'in' AND exclude_from_stats = 0 THEN amount ELSE 0 END), 0) AS total_in,
+                COALESCE(SUM(CASE WHEN transfer_type = 'out' AND exclude_from_stats = 0 THEN amount ELSE 0 END), 0) AS total_out,
+                SUM(CASE WHEN transfer_type = 'in' AND exclude_from_stats = 0 THEN 1 ELSE 0 END) AS count_in,
+                SUM(CASE WHEN transfer_type = 'out' AND exclude_from_stats = 0 THEN 1 ELSE 0 END) AS count_out,
                 SUM(CASE WHEN TRIM(reason) = '' THEN 1 ELSE 0 END) AS unannotated_count,
+                SUM(CASE WHEN exclude_from_stats = 1 THEN 1 ELSE 0 END) AS excluded_count,
                 COUNT(*) AS total_count
             FROM transactions
             WHERE tx_day LIKE ?{$bankClause}
@@ -503,7 +587,7 @@ final class FinanceDb
                 COALESCE(SUM(amount), 0) AS total_out,
                 COUNT(*) AS count
             FROM transactions
-            WHERE tx_day LIKE ? AND transfer_type = 'out'{$bankClause}
+            WHERE tx_day LIKE ? AND transfer_type = 'out' AND exclude_from_stats = 0{$bankClause}
             GROUP BY category
             ORDER BY total_out DESC
         ");
@@ -526,6 +610,7 @@ final class FinanceDb
                 'count_in' => (int) ($tot['count_in'] ?? 0),
                 'count_out' => (int) ($tot['count_out'] ?? 0),
                 'unannotated_count' => (int) ($tot['unannotated_count'] ?? 0),
+                'excluded_count' => (int) ($tot['excluded_count'] ?? 0),
                 'total_count' => (int) ($tot['total_count'] ?? 0),
             ],
             'days' => $days,
@@ -588,7 +673,7 @@ final class FinanceDb
             SELECT id, source, sepay_id, bank_account_id, bank_brand_name, account_last4,
                    transfer_type, amount, accumulated, transaction_date, tx_day,
                    transaction_content, reference_number, payment_code, reason, category, note,
-                   created_at, updated_at
+                   exclude_from_stats, created_at, updated_at
             FROM transactions
             {$whereClause}
             ORDER BY transaction_date DESC, id DESC
@@ -668,9 +753,13 @@ final class FinanceDb
      */
     public function createDebt(array $data): ?array
     {
+        $dueDate = isset($data['due_date']) && trim((string) $data['due_date']) !== ''
+            ? trim((string) $data['due_date'])
+            : null;
+
         $stmt = $this->pdo->prepare("
-            INSERT INTO debts (direction, person_name, amount, reason, note, debt_date, status, settled_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'open', NULL)
+            INSERT INTO debts (direction, person_name, amount, reason, note, debt_date, due_date, status, settled_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'open', NULL)
         ");
         $stmt->execute([
             (string) $data['direction'],
@@ -679,6 +768,7 @@ final class FinanceDb
             (string) ($data['reason'] ?? ''),
             (string) ($data['note'] ?? ''),
             (string) $data['debt_date'],
+            $dueDate,
         ]);
 
         return $this->getDebtById((int) $this->pdo->lastInsertId(), true);
@@ -691,7 +781,7 @@ final class FinanceDb
     {
         $stmt = $this->pdo->prepare('
             SELECT d.id, d.direction, d.person_name, d.amount, d.reason, d.note,
-                   d.debt_date, d.status, d.settled_at, d.created_at, d.updated_at,
+                   d.debt_date, d.due_date, d.status, d.settled_at, d.created_at, d.updated_at,
                    COALESCE(SUM(p.amount), 0) AS paid_amount,
                    COUNT(p.id) AS payments_count
             FROM debts d
@@ -718,7 +808,7 @@ final class FinanceDb
     public function listDebtPayments(int $debtId): array
     {
         $stmt = $this->pdo->prepare('
-            SELECT id, debt_id, amount, paid_at, note, created_at
+            SELECT id, debt_id, amount, paid_at, note, transaction_id, created_at
             FROM debt_payments
             WHERE debt_id = ?
             ORDER BY paid_at DESC, id DESC
@@ -766,7 +856,7 @@ final class FinanceDb
 
         $stmt = $this->pdo->prepare("
             SELECT d.id, d.direction, d.person_name, d.amount, d.reason, d.note,
-                   d.debt_date, d.status, d.settled_at, d.created_at, d.updated_at,
+                   d.debt_date, d.due_date, d.status, d.settled_at, d.created_at, d.updated_at,
                    COALESCE(SUM(p.amount), 0) AS paid_amount,
                    COUNT(p.id) AS payments_count
             FROM debts d
@@ -790,7 +880,7 @@ final class FinanceDb
         if (count($debtIds) > 0) {
             $placeholders = implode(',', array_fill(0, count($debtIds), '?'));
             $payStmt = $this->pdo->prepare("
-                SELECT id, debt_id, amount, paid_at, note, created_at
+                SELECT id, debt_id, amount, paid_at, note, transaction_id, created_at
                 FROM debt_payments
                 WHERE debt_id IN ({$placeholders})
                 ORDER BY paid_at DESC, id DESC
@@ -882,6 +972,9 @@ final class FinanceDb
         $nextDate = array_key_exists('debt_date', $updates)
             ? (string) $updates['debt_date']
             : (string) $existing['debt_date'];
+        $nextDueDate = array_key_exists('due_date', $updates)
+            ? (trim((string) ($updates['due_date'] ?? '')) !== '' ? trim((string) $updates['due_date']) : null)
+            : $existing['due_date'];
 
         $paidAmount = (int) $existing['paid_amount'];
         if ($nextAmount < $paidAmount) {
@@ -896,7 +989,7 @@ final class FinanceDb
         $stmt = $this->pdo->prepare("
             UPDATE debts
             SET direction = ?, person_name = ?, amount = ?, reason = ?, note = ?,
-                debt_date = ?, status = ?, settled_at = ?, updated_at = datetime('now')
+                debt_date = ?, due_date = ?, status = ?, settled_at = ?, updated_at = datetime('now')
             WHERE id = ?
         ");
         $stmt->execute([
@@ -906,6 +999,7 @@ final class FinanceDb
             $nextReason,
             $nextNote,
             $nextDate,
+            $nextDueDate,
             $nextStatus,
             $nextSettledAt,
             $id,
@@ -949,12 +1043,31 @@ final class FinanceDb
 
             $paidAt = (string) $data['paid_at'];
             $note = (string) ($data['note'] ?? '');
+            $txId = isset($data['transaction_id']) && (int) $data['transaction_id'] > 0
+                ? (int) $data['transaction_id']
+                : null;
+
+            if ($txId !== null) {
+                $txCheck = $this->pdo->prepare('SELECT id FROM transactions WHERE id = ?');
+                $txCheck->execute([$txId]);
+                if ($txCheck->fetch() === false) {
+                    $this->pdo->rollBack();
+                    return ['item' => null, 'payment' => null, 'error' => 'tx_not_found'];
+                }
+
+                $dupCheck = $this->pdo->prepare('SELECT id FROM debt_payments WHERE debt_id = ? AND transaction_id = ?');
+                $dupCheck->execute([$debtId, $txId]);
+                if ($dupCheck->fetch() !== false) {
+                    $this->pdo->rollBack();
+                    return ['item' => null, 'payment' => null, 'error' => 'tx_already_linked'];
+                }
+            }
 
             $insertStmt = $this->pdo->prepare('
-                INSERT INTO debt_payments (debt_id, amount, paid_at, note)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO debt_payments (debt_id, amount, paid_at, note, transaction_id)
+                VALUES (?, ?, ?, ?, ?)
             ');
-            $insertStmt->execute([$debtId, $payAmount, $paidAt, $note]);
+            $insertStmt->execute([$debtId, $payAmount, $paidAt, $note, $txId]);
             $paymentId = (int) $this->pdo->lastInsertId();
 
             $newPaid = (int) $existing['paid_amount'] + $payAmount;
@@ -974,7 +1087,7 @@ final class FinanceDb
                 $upd->execute([$debtId]);
             }
 
-            $pStmt = $this->pdo->prepare('SELECT id, debt_id, amount, paid_at, note, created_at FROM debt_payments WHERE id = ?');
+            $pStmt = $this->pdo->prepare('SELECT id, debt_id, amount, paid_at, note, transaction_id, created_at FROM debt_payments WHERE id = ?');
             $pStmt->execute([$paymentId]);
             $paymentRow = $pStmt->fetch();
 
@@ -1033,13 +1146,308 @@ final class FinanceDb
     }
 
     /**
+     * List open debts with a due_date on or before ($todayYmd + $daysAhead).
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function listDueDebtsForReminder(string $todayYmd, int $daysAhead = 3): array
+    {
+        $ts = strtotime($todayYmd . ' 00:00:00');
+        if ($ts === false) {
+            return [];
+        }
+        $cutoffYmd = date('Y-m-d', $ts + max(0, $daysAhead) * 86400);
+
+        $stmt = $this->pdo->prepare("
+            SELECT d.id, d.direction, d.person_name, d.amount, d.reason, d.note,
+                   d.debt_date, d.due_date, d.status, d.settled_at, d.created_at, d.updated_at,
+                   COALESCE(SUM(p.amount), 0) AS paid_amount,
+                   COUNT(p.id) AS payments_count
+            FROM debts d
+            LEFT JOIN debt_payments p ON p.debt_id = d.id
+            WHERE d.status = 'open'
+              AND d.due_date IS NOT NULL
+              AND TRIM(d.due_date) != ''
+              AND d.due_date <= ?
+            GROUP BY d.id
+            ORDER BY d.due_date ASC, d.id ASC
+        ");
+        $stmt->execute([$cutoffYmd]);
+
+        $items = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $items[] = $this->castDebtRow($row, $todayYmd);
+        }
+        return $items;
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    public function listCategoryRules(bool $onlyActive = false): array
+    {
+        $where = $onlyActive ? 'WHERE active = 1' : '';
+        $stmt = $this->pdo->query("
+            SELECT id, keyword, transfer_type, category, default_reason, exclude_from_stats,
+                   priority, active, created_at, updated_at
+            FROM category_rules
+            {$where}
+            ORDER BY priority ASC, id ASC
+        ");
+        $rows = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $rows[] = $this->castCategoryRuleRow($row);
+        }
+        return $rows;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function getCategoryRuleById(int $id): ?array
+    {
+        $stmt = $this->pdo->prepare('
+            SELECT id, keyword, transfer_type, category, default_reason, exclude_from_stats,
+                   priority, active, created_at, updated_at
+            FROM category_rules
+            WHERE id = ?
+        ');
+        $stmt->execute([$id]);
+        $row = $stmt->fetch();
+        return $row === false ? null : $this->castCategoryRuleRow($row);
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     * @return array<string, mixed>|null
+     */
+    public function createCategoryRule(array $data): ?array
+    {
+        $stmt = $this->pdo->prepare('
+            INSERT INTO category_rules (
+                keyword, transfer_type, category, default_reason, exclude_from_stats, priority, active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ');
+        $stmt->execute([
+            trim((string) $data['keyword']),
+            (string) ($data['transfer_type'] ?? 'all'),
+            (string) ($data['category'] ?? 'Khác'),
+            trim((string) ($data['default_reason'] ?? '')),
+            !empty($data['exclude_from_stats']) ? 1 : 0,
+            (int) ($data['priority'] ?? 100),
+            array_key_exists('active', $data) ? (!empty($data['active']) ? 1 : 0) : 1,
+        ]);
+        return $this->getCategoryRuleById((int) $this->pdo->lastInsertId());
+    }
+
+    /**
+     * @param array<string, mixed> $updates
+     * @return array<string, mixed>|null
+     */
+    public function updateCategoryRule(int $id, array $updates): ?array
+    {
+        $existing = $this->getCategoryRuleById($id);
+        if ($existing === null) {
+            return null;
+        }
+
+        $stmt = $this->pdo->prepare("
+            UPDATE category_rules
+            SET keyword = ?, transfer_type = ?, category = ?, default_reason = ?,
+                exclude_from_stats = ?, priority = ?, active = ?, updated_at = datetime('now')
+            WHERE id = ?
+        ");
+        $stmt->execute([
+            array_key_exists('keyword', $updates) ? trim((string) $updates['keyword']) : (string) $existing['keyword'],
+            array_key_exists('transfer_type', $updates) ? (string) $updates['transfer_type'] : (string) $existing['transfer_type'],
+            array_key_exists('category', $updates) ? (string) $updates['category'] : (string) $existing['category'],
+            array_key_exists('default_reason', $updates) ? trim((string) $updates['default_reason']) : (string) $existing['default_reason'],
+            array_key_exists('exclude_from_stats', $updates) ? (!empty($updates['exclude_from_stats']) ? 1 : 0) : (int) $existing['exclude_from_stats'],
+            array_key_exists('priority', $updates) ? (int) $updates['priority'] : (int) $existing['priority'],
+            array_key_exists('active', $updates) ? (!empty($updates['active']) ? 1 : 0) : (int) $existing['active'],
+            $id,
+        ]);
+        return $this->getCategoryRuleById($id);
+    }
+
+    public function deleteCategoryRule(int $id): bool
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM category_rules WHERE id = ?');
+        $stmt->execute([$id]);
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Match a transaction content against active rules (supports '|' separated keyword variants).
+     *
+     * @param array<int, array<string, mixed>> $rules
+     * @return array<string, mixed>|null
+     */
+    public static function matchCategoryRule(array $rules, string $content, string $transferType): ?array
+    {
+        $haystack = trim($content);
+        if ($haystack === '') {
+            return null;
+        }
+
+        foreach ($rules as $rule) {
+            if (empty($rule['active'])) {
+                continue;
+            }
+            $ruleType = (string) ($rule['transfer_type'] ?? 'all');
+            if ($ruleType !== 'all' && $ruleType !== $transferType) {
+                continue;
+            }
+            $rawKeyword = trim((string) ($rule['keyword'] ?? ''));
+            if ($rawKeyword === '') {
+                continue;
+            }
+            $variants = array_filter(array_map('trim', explode('|', $rawKeyword)), static fn (string $v): bool => $v !== '');
+            foreach ($variants as $variant) {
+                if (mb_stripos($haystack, $variant, 0, 'UTF-8') !== false) {
+                    return $rule;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Retroactively apply active category_rules to existing unannotated transactions.
+     *
+     * @return array{matched: int, updated: int, dry_run: bool}
+     */
+    public function applyCategoryRulesToExisting(bool $dryRun = false, string $bankAccountId = '', bool $includeManual = false): array
+    {
+        $rules = $this->listCategoryRules(true);
+        if (count($rules) === 0) {
+            return ['matched' => 0, 'updated' => 0, 'dry_run' => $dryRun];
+        }
+
+        $sql = "SELECT id, transfer_type, transaction_content, reason, category, exclude_from_stats
+                FROM transactions
+                WHERE TRIM(reason) = ''";
+        $params = [];
+        if ($bankAccountId !== '') {
+            $sql .= $includeManual
+                ? " AND (bank_account_id = ? OR source = 'manual')"
+                : ' AND bank_account_id = ?';
+            $params[] = $bankAccountId;
+        }
+
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute($params);
+        $candidates = $stmt->fetchAll();
+
+        $matched = 0;
+        $updated = 0;
+
+        if (!$dryRun) {
+            $updStmt = $this->pdo->prepare("
+                UPDATE transactions
+                SET category = ?, reason = ?, exclude_from_stats = ?, updated_at = datetime('now')
+                WHERE id = ?
+            ");
+            $this->pdo->beginTransaction();
+            try {
+                foreach ($candidates as $tx) {
+                    $rule = self::matchCategoryRule(
+                        $rules,
+                        (string) ($tx['transaction_content'] ?? ''),
+                        (string) ($tx['transfer_type'] ?? 'out')
+                    );
+                    if ($rule === null) {
+                        continue;
+                    }
+                    $matched += 1;
+                    $nextCat = (string) $rule['category'];
+                    $nextReason = trim((string) $rule['default_reason']) !== ''
+                        ? (string) $rule['default_reason']
+                        : (string) ($tx['reason'] ?? '');
+                    $nextExclude = !empty($rule['exclude_from_stats'])
+                        ? 1
+                        : (int) ($tx['exclude_from_stats'] ?? 0);
+
+                    $updStmt->execute([$nextCat, $nextReason, $nextExclude, (int) $tx['id']]);
+                    if ($updStmt->rowCount() > 0) {
+                        $updated += 1;
+                    }
+                }
+                $this->pdo->commit();
+            } catch (Throwable $e) {
+                if ($this->pdo->inTransaction()) {
+                    $this->pdo->rollBack();
+                }
+                throw $e;
+            }
+        } else {
+            foreach ($candidates as $tx) {
+                $rule = self::matchCategoryRule(
+                    $rules,
+                    (string) ($tx['transaction_content'] ?? ''),
+                    (string) ($tx['transfer_type'] ?? 'out')
+                );
+                if ($rule !== null) {
+                    $matched += 1;
+                }
+            }
+        }
+
+        return ['matched' => $matched, 'updated' => $updated, 'dry_run' => $dryRun];
+    }
+
+    /**
      * @param array<string, mixed> $row
      * @return array<string, mixed>
      */
-    private function castDebtRow(array $row): array
+    private function castCategoryRuleRow(array $row): array
+    {
+        return [
+            'id' => (int) $row['id'],
+            'keyword' => (string) $row['keyword'],
+            'transfer_type' => (string) $row['transfer_type'],
+            'category' => (string) $row['category'],
+            'default_reason' => (string) $row['default_reason'],
+            'exclude_from_stats' => (int) $row['exclude_from_stats'],
+            'priority' => (int) $row['priority'],
+            'active' => (int) $row['active'],
+            'created_at' => (string) $row['created_at'],
+            'updated_at' => (string) $row['updated_at'],
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     * @return array<string, mixed>
+     */
+    private function castDebtRow(array $row, ?string $referenceDay = null): array
     {
         $amount = (int) $row['amount'];
         $paidAmount = (int) ($row['paid_amount'] ?? 0);
+        $status = (string) $row['status'];
+        $dueDateRaw = isset($row['due_date']) && trim((string) $row['due_date']) !== ''
+            ? trim((string) $row['due_date'])
+            : null;
+
+        $dueStatus = 'none';
+        $daysUntilDue = null;
+        if ($dueDateRaw !== null && $status === 'open') {
+            $todayStr = $referenceDay ?? date('Y-m-d');
+            $todayTs = strtotime($todayStr . ' 00:00:00');
+            $dueTs = strtotime($dueDateRaw . ' 00:00:00');
+            if ($todayTs !== false && $dueTs !== false) {
+                $daysUntilDue = (int) round(($dueTs - $todayTs) / 86400);
+                if ($daysUntilDue < 0) {
+                    $dueStatus = 'overdue';
+                } elseif ($daysUntilDue <= 3) {
+                    $dueStatus = 'due_soon';
+                } else {
+                    $dueStatus = 'ok';
+                }
+            }
+        }
+
         return [
             'id' => (int) $row['id'],
             'direction' => (string) $row['direction'],
@@ -1051,7 +1459,10 @@ final class FinanceDb
             'reason' => (string) $row['reason'],
             'note' => (string) $row['note'],
             'debt_date' => (string) $row['debt_date'],
-            'status' => (string) $row['status'],
+            'due_date' => $dueDateRaw,
+            'due_status' => $dueStatus,
+            'days_until_due' => $daysUntilDue,
+            'status' => $status,
             'settled_at' => $row['settled_at'] !== null ? (string) $row['settled_at'] : null,
             'created_at' => (string) $row['created_at'],
             'updated_at' => (string) $row['updated_at'],
@@ -1070,6 +1481,9 @@ final class FinanceDb
             'amount' => (int) $row['amount'],
             'paid_at' => (string) $row['paid_at'],
             'note' => (string) $row['note'],
+            'transaction_id' => isset($row['transaction_id']) && $row['transaction_id'] !== null
+                ? (int) $row['transaction_id']
+                : null,
             'created_at' => (string) $row['created_at'],
         ];
     }
@@ -1083,6 +1497,7 @@ final class FinanceDb
         $row['id'] = (int) $row['id'];
         $row['amount'] = (int) $row['amount'];
         $row['accumulated'] = $row['accumulated'] === null ? null : (int) $row['accumulated'];
+        $row['exclude_from_stats'] = isset($row['exclude_from_stats']) ? (int) $row['exclude_from_stats'] : 0;
         return $row;
     }
 

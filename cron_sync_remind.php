@@ -52,14 +52,81 @@ function runSyncAndRemind(
         $db->setSyncState('last_sync_at', date('Y-m-d H:i:s', $nowTs));
     }
 
+    // Helper: check open debts due within 3 days or overdue (max 1 reminder per day, respects quiet hours)
+    $checkAndNotifyDueDebts = static function () use ($config, $db, $oneSignal, $nowTs): bool {
+        if (!$oneSignal->isConfigured()) {
+            return false;
+        }
+        $hour = (int) date('G', $nowTs);
+        $quietStart = $config['remind_quiet_start'] ?? null;
+        $quietEnd = $config['remind_quiet_end'] ?? null;
+        if (isWithinQuietHours($hour, $quietStart, $quietEnd)) {
+            return false;
+        }
+
+        $todayYmd = date('Y-m-d', $nowTs);
+        $lastDebtRemind = $db->getSyncState('last_debt_remind_day');
+        if ($lastDebtRemind !== null && $lastDebtRemind['value'] === $todayYmd) {
+            return false;
+        }
+
+        $dueDebts = $db->listDueDebtsForReminder($todayYmd, 3);
+        if (count($dueDebts) === 0) {
+            return false;
+        }
+
+        $parts = [];
+        foreach (array_slice($dueDebts, 0, 3) as $d) {
+            $days = (int) ($d['days_until_due'] ?? 0);
+            $when = $days < 0
+                ? 'quá hạn ' . abs($days) . ' ngày'
+                : ($days === 0 ? 'hôm nay' : "còn {$days} ngày");
+            $rem = number_format((int) ($d['remaining_amount'] ?? 0), 0, ',', '.') . ' ₫';
+            $parts[] = ($d['person_name'] ?? '') . " ({$rem}, {$when})";
+        }
+        $extra = count($dueDebts) > 3 ? ' và ' . (count($dueDebts) - 3) . ' khoản khác' : '';
+        $title = 'KN Finance — Nhắc hạn sổ nợ';
+        $message = 'Có ' . count($dueDebts) . ' khoản nợ đến hạn: ' . implode('; ', $parts) . $extra . '.';
+        $appPublicUrl = trim((string) ($config['app_public_url'] ?? ''));
+        $targetUrl = $appPublicUrl !== '' ? $appPublicUrl . '/debts.php' : '';
+
+        try {
+            $res = $oneSignal->sendPush($title, $message, $targetUrl);
+            $db->setSyncState('last_debt_remind_day', $todayYmd);
+            $db->logNotification([
+                'kind' => 'cron_debt_due',
+                'title' => $title,
+                'message' => $message,
+                'target_url' => $targetUrl,
+                'status' => 'sent',
+                'provider_id' => (string) ($res['id'] ?? ''),
+                'created_at' => date('Y-m-d H:i:s', $nowTs),
+            ]);
+            return true;
+        } catch (OneSignalException $pushErr) {
+            $db->logNotification([
+                'kind' => 'cron_debt_due',
+                'title' => $title,
+                'message' => $message,
+                'target_url' => $targetUrl,
+                'status' => 'failed',
+                'error_text' => $pushErr->getMessage(),
+                'created_at' => date('Y-m-d H:i:s', $nowTs),
+            ]);
+            return false;
+        }
+    };
+
     // 2. Count transactions still missing spending reason / classification
     $unannotated = $db->countUnannotatedTransactions($lockedBankId, $lockedBankId !== '');
+    $debtDueNotified = $checkAndNotifyDueDebts();
 
     if ($inserted === 0 && $unannotated === 0) {
         $db->setSyncState('last_remind_ts', '0');
         return [
-            'action' => 'none_pending',
-            'notified' => false,
+            'action' => $debtDueNotified ? 'notified_debt_due' : 'none_pending',
+            'notified' => $debtDueNotified,
+            'debt_due_notified' => $debtDueNotified,
             'fetched' => $fetched,
             'inserted' => 0,
             'unannotated' => 0,
