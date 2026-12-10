@@ -85,11 +85,15 @@ const els = {
   txContentInput: document.getElementById('txContentInput'),
   txReasonInput: document.getElementById('txReasonInput'),
   txCategorySelect: document.getElementById('txCategorySelect'),
+  txTagsInput: document.getElementById('txTagsInput'),
   txNoteInput: document.getElementById('txNoteInput'),
   txExcludeStatsInput: document.getElementById('txExcludeStatsInput'),
   linkDebtBox: document.getElementById('linkDebtBox'),
   linkDebtSelect: document.getElementById('linkDebtSelect'),
   linkDebtBtn: document.getElementById('linkDebtBtn'),
+  aiSuggestBtn: document.getElementById('aiSuggestBtn'),
+  customCategoryInput: document.getElementById('customCategoryInput'),
+  addCustomCategoryBtn: document.getElementById('addCustomCategoryBtn'),
   txFormError: document.getElementById('txFormError'),
   manualFieldsGroup: document.getElementById('manualFieldsGroup'),
   sepayReadonlyCard: document.getElementById('sepayReadonlyCard'),
@@ -618,6 +622,9 @@ function renderTransactions() {
     if (isExcluded) {
       tags.appendChild(createEl('span', 'badge-status badge-warn', 'KHÔNG TÍNH THU/CHI'));
     }
+    if (tx.tags && tx.tags.trim()) {
+      tags.appendChild(createEl('span', 'badge-status badge-neutral font-metric', tx.tags.trim()));
+    }
     tags.appendChild(
       createEl(
         'span',
@@ -946,6 +953,7 @@ function openEditDialog(tx) {
   els.txSourceInput.value = tx.source;
   els.txReasonInput.value = tx.reason || '';
   els.txCategorySelect.value = tx.category || 'Khác';
+  if (els.txTagsInput) els.txTagsInput.value = tx.tags || '';
   els.txNoteInput.value = tx.note || '';
   if (els.txExcludeStatsInput) {
     els.txExcludeStatsInput.checked = Boolean(tx.exclude_from_stats);
@@ -1130,6 +1138,7 @@ function bindEvents() {
     const source = els.txSourceInput.value;
     const reason = els.txReasonInput.value.trim();
     const category = els.txCategorySelect.value;
+    const tags = els.txTagsInput ? els.txTagsInput.value.trim() : '';
     const note = els.txNoteInput.value.trim();
     const excludeFromStats = els.txExcludeStatsInput ? els.txExcludeStatsInput.checked : false;
 
@@ -1145,7 +1154,7 @@ function bindEvents() {
       if (id && source === 'sepay') {
         await apiRequest(`/transactions/${id}`, {
           method: 'PATCH',
-          body: { reason, category, note, exclude_from_stats: excludeFromStats },
+          body: { reason, category, tags, note, exclude_from_stats: excludeFromStats },
         });
         showToast('Đã cập nhật lý do chi tiêu cho giao dịch SePay.');
       } else {
@@ -1162,6 +1171,7 @@ function bindEvents() {
           transaction_content: els.txContentInput.value.trim(),
           reason,
           category,
+          tags,
           note,
           exclude_from_stats: excludeFromStats,
         };
@@ -1372,6 +1382,65 @@ function bindEvents() {
       showToast(err.message, 'error');
     } finally {
       els.applyRulesBtn.disabled = false;
+    }
+  });
+
+  // Add custom category
+  els.addCustomCategoryBtn?.addEventListener('click', async () => {
+    const name = (els.customCategoryInput?.value || '').trim();
+    if (!name) {
+      showToast('Nhập tên danh mục cần thêm.', 'error');
+      return;
+    }
+    els.addCustomCategoryBtn.disabled = true;
+    try {
+      const res = await apiRequest('/categories', { method: 'POST', body: { name } });
+      if (res.all) {
+        state.health.categories = res.all;
+        populateCategories();
+      }
+      els.customCategoryInput.value = '';
+      showToast(`Đã thêm danh mục "${name}".`);
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      els.addCustomCategoryBtn.disabled = false;
+    }
+  });
+
+  // AI batch suggestion for unannotated transactions in current month
+  els.aiSuggestBtn?.addEventListener('click', async () => {
+    els.aiSuggestBtn.disabled = true;
+    const origLabel = els.aiSuggestBtn.textContent;
+    els.aiSuggestBtn.textContent = '✨ Đang phân tích...';
+    try {
+      const res = await apiRequest('/ai/suggest-annotations', {
+        method: 'POST',
+        body: { month: getCurrentYearMonth() },
+      });
+      const list = res.suggestions || [];
+      if (!list.length) {
+        showToast('Không có giao dịch chưa gắn lý do nào để AI gợi ý trong tháng này.');
+        return;
+      }
+      const preview = list.slice(0, 5).map((s) => `• #${s.id}: ${s.reason} [${s.category}]`).join('\n');
+      const ok = window.confirm(
+        `AI gợi ý phân loại cho ${list.length} giao dịch:\n${preview}${list.length > 5 ? '\n...' : ''}\n\nBạn có muốn áp dụng toàn bộ gợi ý này không?`,
+      );
+      if (!ok) return;
+      for (const s of list) {
+        await apiRequest(`/transactions/${s.id}`, {
+          method: 'PATCH',
+          body: { reason: s.reason, category: s.category },
+        });
+      }
+      showToast(`Đã áp dụng gợi ý AI cho ${list.length} giao dịch!`);
+      await loadMonthAndTransactions({ silent: true });
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      els.aiSuggestBtn.disabled = false;
+      els.aiSuggestBtn.textContent = origLabel;
     }
   });
 }

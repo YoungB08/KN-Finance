@@ -117,16 +117,170 @@ function runSyncAndRemind(
         }
     };
 
+    // Helper: check monthly budgets (>= 80% warning / >= 100% exceeded) & recurring bills due within 3 days
+    $checkBudgetsAndBills = static function () use ($config, $db, $oneSignal, $nowTs, $lockedBankId): array {
+        $result = ['budget_notified' => false, 'bill_notified' => false];
+        if (!$oneSignal->isConfigured()) {
+            return $result;
+        }
+        $hour = (int) date('G', $nowTs);
+        if (isWithinQuietHours($hour, $config['remind_quiet_start'] ?? null, $config['remind_quiet_end'] ?? null)) {
+            return $result;
+        }
+
+        $todayYmd = date('Y-m-d', $nowTs);
+        $currentYm = date('Y-m', $nowTs);
+        $appPublicUrl = trim((string) ($config['app_public_url'] ?? ''));
+        $targetUrl = $appPublicUrl !== '' ? $appPublicUrl . '/budgets.php' : '';
+
+        // 1) Budget threshold alerts (once per month+category+level)
+        $budgets = $db->listBudgetsWithProgress($currentYm, $lockedBankId, $lockedBankId !== '');
+        $alerts = [];
+        $keysToMark = [];
+        foreach ($budgets as $b) {
+            if ($b['status'] !== 'warning' && $b['status'] !== 'exceeded') {
+                continue;
+            }
+            $stateKey = 'budget_alert_' . $currentYm . '_' . md5((string) $b['category']) . '_' . $b['status'];
+            if ($db->getSyncState($stateKey) !== null) {
+                continue;
+            }
+            $alerts[] = sprintf('%s (%.0f%%)', (string) $b['category'], (float) $b['percent']);
+            $keysToMark[] = $stateKey;
+        }
+        if (count($alerts) > 0) {
+            $title = 'KN Finance — Cảnh báo ngân sách';
+            $message = 'Ngân sách tháng ' . $currentYm . ' chạm ngưỡng: ' . implode(', ', array_slice($alerts, 0, 4)) . '.';
+            try {
+                $res = $oneSignal->sendPush($title, $message, $targetUrl);
+                foreach ($keysToMark as $k) {
+                    $db->setSyncState($k, $todayYmd);
+                }
+                $db->logNotification([
+                    'kind' => 'cron_budget_alert',
+                    'title' => $title,
+                    'message' => $message,
+                    'target_url' => $targetUrl,
+                    'status' => 'sent',
+                    'provider_id' => (string) ($res['id'] ?? ''),
+                    'created_at' => date('Y-m-d H:i:s', $nowTs),
+                ]);
+                $result['budget_notified'] = true;
+            } catch (OneSignalException $e) {
+                $db->logNotification([
+                    'kind' => 'cron_budget_alert',
+                    'title' => $title,
+                    'message' => $message,
+                    'target_url' => $targetUrl,
+                    'status' => 'failed',
+                    'error_text' => $e->getMessage(),
+                    'created_at' => date('Y-m-d H:i:s', $nowTs),
+                ]);
+            }
+        }
+
+        // 2) Recurring bills due within 3 days or overdue (once per day)
+        $lastBillRemind = $db->getSyncState('last_bill_remind_day');
+        if ($lastBillRemind === null || $lastBillRemind['value'] !== $todayYmd) {
+            $bills = $db->listRecurringBillsForMonth($currentYm, $todayYmd);
+            $dueBills = array_values(array_filter(
+                $bills,
+                static fn (array $b): bool => !empty($b['active']) && $b['month_status'] === 'pending' && ($b['due_state'] === 'due_soon' || $b['due_state'] === 'overdue')
+            ));
+            if (count($dueBills) > 0) {
+                $parts = [];
+                foreach (array_slice($dueBills, 0, 3) as $b) {
+                    $parts[] = $b['title'] . ' (' . number_format((int) $b['amount'], 0, ',', '.') . ' ₫)';
+                }
+                $title = 'KN Finance — Nhắc hóa đơn định kỳ';
+                $message = 'Có ' . count($dueBills) . ' hóa đơn sắp/đến hạn: ' . implode(', ', $parts) . '.';
+                try {
+                    $res = $oneSignal->sendPush($title, $message, $targetUrl);
+                    $db->setSyncState('last_bill_remind_day', $todayYmd);
+                    $db->logNotification([
+                        'kind' => 'cron_bill_due',
+                        'title' => $title,
+                        'message' => $message,
+                        'target_url' => $targetUrl,
+                        'status' => 'sent',
+                        'provider_id' => (string) ($res['id'] ?? ''),
+                        'created_at' => date('Y-m-d H:i:s', $nowTs),
+                    ]);
+                    $result['bill_notified'] = true;
+                } catch (OneSignalException $e) {
+                    $db->logNotification([
+                        'kind' => 'cron_bill_due',
+                        'title' => $title,
+                        'message' => $message,
+                        'target_url' => $targetUrl,
+                        'status' => 'failed',
+                        'error_text' => $e->getMessage(),
+                        'created_at' => date('Y-m-d H:i:s', $nowTs),
+                    ]);
+                }
+            }
+        }
+
+        // 3) PayLater / BNPL installments due within 3 days or overdue (once per day)
+        $result['paylater_notified'] = false;
+        $lastPlRemind = $db->getSyncState('last_paylater_remind_day');
+        if ($lastPlRemind === null || $lastPlRemind['value'] !== $todayYmd) {
+            $duePl = $db->listDuePaylaterInstallmentsForReminder($todayYmd, 3);
+            if (count($duePl) > 0) {
+                $parts = [];
+                foreach (array_slice($duePl, 0, 3) as $pl) {
+                    $d = (int) $pl['days_until_due'];
+                    $when = $d < 0 ? 'quá hạn ' . abs($d) . ' ngày' : ($d === 0 ? 'hôm nay' : "còn {$d} ngày");
+                    $parts[] = $pl['provider'] . ' - ' . $pl['title'] . ' (' . number_format((int) $pl['amount'], 0, ',', '.') . " ₫, {$when})";
+                }
+                $title = 'KN Finance — Nhắc lịch Trả sau';
+                $message = 'Có ' . count($duePl) . ' kỳ trả sau đến hạn: ' . implode('; ', $parts) . '.';
+                $plUrl = $appPublicUrl !== '' ? $appPublicUrl . '/paylater.php' : '';
+                try {
+                    $res = $oneSignal->sendPush($title, $message, $plUrl);
+                    $db->setSyncState('last_paylater_remind_day', $todayYmd);
+                    $db->logNotification([
+                        'kind' => 'cron_paylater_due',
+                        'title' => $title,
+                        'message' => $message,
+                        'target_url' => $plUrl,
+                        'status' => 'sent',
+                        'provider_id' => (string) ($res['id'] ?? ''),
+                        'created_at' => date('Y-m-d H:i:s', $nowTs),
+                    ]);
+                    $result['paylater_notified'] = true;
+                } catch (OneSignalException $e) {
+                    $db->logNotification([
+                        'kind' => 'cron_paylater_due',
+                        'title' => $title,
+                        'message' => $message,
+                        'target_url' => $plUrl,
+                        'status' => 'failed',
+                        'error_text' => $e->getMessage(),
+                        'created_at' => date('Y-m-d H:i:s', $nowTs),
+                    ]);
+                }
+            }
+        }
+
+        return $result;
+    };
+
     // 2. Count transactions still missing spending reason / classification
     $unannotated = $db->countUnannotatedTransactions($lockedBankId, $lockedBankId !== '');
     $debtDueNotified = $checkAndNotifyDueDebts();
+    $phase2Notifs = $checkBudgetsAndBills();
+    $anyExtraNotified = $debtDueNotified || $phase2Notifs['budget_notified'] || $phase2Notifs['bill_notified'] || !empty($phase2Notifs['paylater_notified']);
 
     if ($inserted === 0 && $unannotated === 0) {
         $db->setSyncState('last_remind_ts', '0');
         return [
-            'action' => $debtDueNotified ? 'notified_debt_due' : 'none_pending',
-            'notified' => $debtDueNotified,
+            'action' => $debtDueNotified ? 'notified_debt_due' : ($anyExtraNotified ? 'notified_schedule' : 'none_pending'),
+            'notified' => $anyExtraNotified,
             'debt_due_notified' => $debtDueNotified,
+            'budget_notified' => $phase2Notifs['budget_notified'],
+            'bill_notified' => $phase2Notifs['bill_notified'],
+            'paylater_notified' => !empty($phase2Notifs['paylater_notified']),
             'fetched' => $fetched,
             'inserted' => 0,
             'unannotated' => 0,

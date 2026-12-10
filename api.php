@@ -93,9 +93,10 @@ function handleApiRequest(
         return null;
     };
 
-    $sanitizeCategory = static function ($value, string $transferType): string {
+    $sanitizeCategory = static function ($value, string $transferType) use ($db): string {
         $clean = trim((string) ($value ?? ''));
-        if (in_array($clean, FinanceDb::ALLOWED_CATEGORIES, true)) {
+        $allowed = $db->listAllCategories();
+        if (in_array($clean, $allowed, true)) {
             return $clean;
         }
         return $transferType === 'in' ? 'Thu nhập' : 'Khác';
@@ -112,6 +113,8 @@ function handleApiRequest(
                     'sepay_env' => $config['sepay_env'],
                     'sepay_configured' => $config['has_sepay_api_key'],
                     'default_bank_account_id' => $lockedBankId,
+                    'savings_bank_account_id' => trim((string) ($config['savings_bank_account_id'] ?? '')),
+                    'savings_bank_configured' => trim((string) ($config['savings_bank_account_id'] ?? '')) !== '',
                     'single_account_mode' => $lockedBankId !== '',
                     'auto_sync_on_reload' => (bool) ($config['auto_sync_on_reload'] ?? true),
                     'auto_sync_cooldown_seconds' => (int) ($config['auto_sync_cooldown_seconds'] ?? 3),
@@ -120,7 +123,7 @@ function handleApiRequest(
                     'onesignal_configured' => !empty($config['has_onesignal_config']),
                     'remind_interval_minutes' => (int) ($config['remind_interval_minutes'] ?? 60),
                     'last_sync_at' => $lastSync['value'] ?? null,
-                    'categories' => FinanceDb::ALLOWED_CATEGORIES,
+                    'categories' => $db->listAllCategories(),
                 ],
             ];
         }
@@ -201,6 +204,7 @@ function handleApiRequest(
                 'transaction_content' => mb_substr(trim((string) ($body['transaction_content'] ?? '')), 0, 500, 'UTF-8'),
                 'bank_brand_name' => mb_substr(trim((string) ($body['bank_brand_name'] ?? 'Tiền mặt')) ?: 'Tiền mặt', 0, 40, 'UTF-8'),
                 'exclude_from_stats' => !empty($body['exclude_from_stats']) ? 1 : 0,
+                'tags' => mb_substr(trim((string) ($body['tags'] ?? '')), 0, 160, 'UTF-8'),
             ]);
 
             return ['status' => 201, 'data' => ['item' => $created]];
@@ -238,6 +242,9 @@ function handleApiRequest(
 
                 if (array_key_exists('exclude_from_stats', $body)) {
                     $updates['exclude_from_stats'] = !empty($body['exclude_from_stats']) ? 1 : 0;
+                }
+                if (array_key_exists('tags', $body)) {
+                    $updates['tags'] = mb_substr(trim((string) $body['tags']), 0, 160, 'UTF-8');
                 }
 
                 if ($existing['source'] === 'manual') {
@@ -701,6 +708,9 @@ function handleApiRequest(
                 if (array_key_exists('exclude_from_stats', $body)) {
                     $updates['exclude_from_stats'] = !empty($body['exclude_from_stats']) ? 1 : 0;
                 }
+                if (array_key_exists('tags', $body)) {
+                    $updates['tags'] = mb_substr(trim((string) $body['tags']), 0, 160, 'UTF-8');
+                }
                 if (array_key_exists('priority', $body)) {
                     $updates['priority'] = max(1, min(9999, (int) $body['priority']));
                 }
@@ -719,6 +729,530 @@ function handleApiRequest(
                 }
                 return ['status' => 200, 'data' => ['deleted' => true]];
             }
+        }
+
+        // GET /budgets — monthly category budgets with live progress
+        if ($method === 'GET' && $route === '/budgets') {
+            $month = trim((string) ($query['month'] ?? date('Y-m', $nowTs)));
+            if (preg_match($monthRe, $month) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Tham số month phải có định dạng YYYY-MM.']];
+            }
+            $bankAccountId = $lockedBankId !== '' ? $lockedBankId : trim((string) ($query['bank_account_id'] ?? ''));
+            $items = $db->listBudgetsWithProgress($month, $bankAccountId, $lockedBankId !== '');
+            $totalLimit = 0;
+            $totalSpent = 0;
+            foreach ($items as $b) {
+                $totalLimit += (int) $b['limit_amount'];
+                $totalSpent += (int) $b['spent_amount'];
+            }
+            return [
+                'status' => 200,
+                'data' => [
+                    'month' => $month,
+                    'items' => $items,
+                    'summary' => [
+                        'total_limit' => $totalLimit,
+                        'total_spent' => $totalSpent,
+                        'remaining' => $totalLimit - $totalSpent,
+                        'percent' => $totalLimit > 0 ? round(($totalSpent / $totalLimit) * 100, 1) : 0.0,
+                    ],
+                ],
+            ];
+        }
+
+        // POST /budgets — create or update a monthly category budget
+        if ($method === 'POST' && $route === '/budgets') {
+            $month = trim((string) ($body['year_month'] ?? date('Y-m', $nowTs)));
+            if (preg_match($monthRe, $month) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Tháng phải có định dạng YYYY-MM.']];
+            }
+            $category = trim((string) ($body['category'] ?? ''));
+            if ($category === '' || mb_strlen($category, 'UTF-8') > 80) {
+                return ['status' => 400, 'data' => ['error' => 'Vui lòng chọn danh mục hợp lệ.']];
+            }
+            $limitAmount = $parsePositiveIntVnd($body['limit_amount'] ?? null);
+            if ($limitAmount === null) {
+                return ['status' => 400, 'data' => ['error' => 'Hạn mức ngân sách phải là số nguyên dương (VNĐ).']];
+            }
+            $saved = $db->upsertBudget($month, $category, $limitAmount);
+            return ['status' => 201, 'data' => ['item' => $saved]];
+        }
+
+        // POST /budgets/copy-prev — copy previous month budgets into target month
+        if ($method === 'POST' && $route === '/budgets/copy-prev') {
+            $month = trim((string) ($body['year_month'] ?? date('Y-m', $nowTs)));
+            if (preg_match($monthRe, $month) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Tháng phải có định dạng YYYY-MM.']];
+            }
+            $copied = $db->copyBudgetsFromPreviousMonth($month);
+            return ['status' => 200, 'data' => ['copied' => $copied, 'year_month' => $month]];
+        }
+
+        // DELETE /budgets/{id}
+        if ($method === 'DELETE' && preg_match('#^/budgets/(\d+)$#', $route, $m) === 1) {
+            $deleted = $db->deleteBudget((int) $m[1]);
+            if (!$deleted) {
+                return ['status' => 404, 'data' => ['error' => 'Không tìm thấy hạn mức ngân sách.']];
+            }
+            return ['status' => 200, 'data' => ['deleted' => true]];
+        }
+
+        // GET /bills — recurring bills status for selected month
+        if ($method === 'GET' && $route === '/bills') {
+            $month = trim((string) ($query['month'] ?? date('Y-m', $nowTs)));
+            if (preg_match($monthRe, $month) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Tham số month phải có định dạng YYYY-MM.']];
+            }
+            $items = $db->listRecurringBillsForMonth($month, date('Y-m-d', $nowTs));
+            return ['status' => 200, 'data' => ['month' => $month, 'items' => $items, 'total' => count($items)]];
+        }
+
+        // POST /bills — create recurring bill
+        if ($method === 'POST' && $route === '/bills') {
+            $title = trim((string) ($body['title'] ?? ''));
+            if ($title === '' || mb_strlen($title, 'UTF-8') > 160) {
+                return ['status' => 400, 'data' => ['error' => 'Tên hóa đơn phải từ 1–160 ký tự.']];
+            }
+            $amount = $parsePositiveIntVnd($body['amount'] ?? null);
+            if ($amount === null) {
+                return ['status' => 400, 'data' => ['error' => 'Số tiền dự kiến phải là số nguyên dương (VNĐ).']];
+            }
+            $dueDay = (int) ($body['due_day'] ?? 1);
+            if ($dueDay < 1 || $dueDay > 31) {
+                return ['status' => 400, 'data' => ['error' => 'Ngày đóng hàng tháng phải từ 1 đến 31.']];
+            }
+            $category = trim((string) ($body['category'] ?? 'Hóa đơn')) ?: 'Hóa đơn';
+            $created = $db->createRecurringBill([
+                'title' => $title,
+                'amount' => $amount,
+                'category' => mb_substr($category, 0, 80, 'UTF-8'),
+                'due_day' => $dueDay,
+                'note' => mb_substr(trim((string) ($body['note'] ?? '')), 0, 300, 'UTF-8'),
+                'active' => array_key_exists('active', $body) ? (!empty($body['active']) ? 1 : 0) : 1,
+            ]);
+            return ['status' => 201, 'data' => ['item' => $created]];
+        }
+
+        // POST /bills/{id}/status — mark recurring bill paid / skipped / pending for a month
+        if ($method === 'POST' && preg_match('#^/bills/(\d+)/status$#', $route, $m) === 1) {
+            $billId = (int) $m[1];
+            $month = trim((string) ($body['year_month'] ?? date('Y-m', $nowTs)));
+            if (preg_match($monthRe, $month) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Tháng phải có định dạng YYYY-MM.']];
+            }
+            $status = strtolower(trim((string) ($body['status'] ?? 'paid')));
+            if (!in_array($status, ['paid', 'skipped', 'pending'], true)) {
+                return ['status' => 400, 'data' => ['error' => 'Trạng thái hóa đơn chỉ nhận paid, skipped hoặc pending.']];
+            }
+            $paidAmount = isset($body['paid_amount']) && $body['paid_amount'] !== ''
+                ? ($parsePositiveIntVnd($body['paid_amount']) ?? 0)
+                : 0;
+            $paidAt = $normalizeDateTime($body['paid_at'] ?? '') ?? $formatNow();
+            $txId = isset($body['transaction_id']) && (int) $body['transaction_id'] > 0 ? (int) $body['transaction_id'] : null;
+            $note = mb_substr(trim((string) ($body['note'] ?? '')), 0, 300, 'UTF-8');
+
+            $ok = $db->markRecurringBillStatus($billId, $month, $status, $paidAmount, $paidAt, $txId, $note);
+            if (!$ok) {
+                return ['status' => 404, 'data' => ['error' => 'Không tìm thấy hóa đơn định kỳ.']];
+            }
+            return ['status' => 200, 'data' => ['updated' => true, 'bill_id' => $billId, 'year_month' => $month, 'status' => $status]];
+        }
+
+        // PATCH/PUT/DELETE /bills/{id}
+        if (preg_match('#^/bills/(\d+)$#', $route, $m) === 1) {
+            $billId = (int) $m[1];
+            if ($method === 'PATCH' || $method === 'PUT') {
+                $updates = [];
+                if (array_key_exists('title', $body)) {
+                    $t = trim((string) $body['title']);
+                    if ($t === '' || mb_strlen($t, 'UTF-8') > 160) {
+                        return ['status' => 400, 'data' => ['error' => 'Tên hóa đơn phải từ 1–160 ký tự.']];
+                    }
+                    $updates['title'] = $t;
+                }
+                if (array_key_exists('amount', $body)) {
+                    $amt = $parsePositiveIntVnd($body['amount']);
+                    if ($amt === null) {
+                        return ['status' => 400, 'data' => ['error' => 'Số tiền phải là số nguyên dương (VNĐ).']];
+                    }
+                    $updates['amount'] = $amt;
+                }
+                if (array_key_exists('due_day', $body)) {
+                    $dd = (int) $body['due_day'];
+                    if ($dd < 1 || $dd > 31) {
+                        return ['status' => 400, 'data' => ['error' => 'Ngày đóng phải từ 1 đến 31.']];
+                    }
+                    $updates['due_day'] = $dd;
+                }
+                if (array_key_exists('category', $body)) {
+                    $updates['category'] = mb_substr(trim((string) $body['category']) ?: 'Hóa đơn', 0, 80, 'UTF-8');
+                }
+                if (array_key_exists('note', $body)) {
+                    $updates['note'] = mb_substr(trim((string) $body['note']), 0, 300, 'UTF-8');
+                }
+                if (array_key_exists('active', $body)) {
+                    $updates['active'] = !empty($body['active']) ? 1 : 0;
+                }
+                $updated = $db->updateRecurringBill($billId, $updates);
+                if ($updated === null) {
+                    return ['status' => 404, 'data' => ['error' => 'Không tìm thấy hóa đơn định kỳ.']];
+                }
+                return ['status' => 200, 'data' => ['item' => $updated]];
+            }
+            if ($method === 'DELETE') {
+                $deleted = $db->deleteRecurringBill($billId);
+                if (!$deleted) {
+                    return ['status' => 404, 'data' => ['error' => 'Không tìm thấy hóa đơn định kỳ.']];
+                }
+                return ['status' => 200, 'data' => ['deleted' => true]];
+            }
+        }
+
+        // GET /analytics — multi-month cashflow trend & category comparison
+        if ($method === 'GET' && $route === '/analytics') {
+            $month = trim((string) ($query['month'] ?? date('Y-m', $nowTs)));
+            if (preg_match($monthRe, $month) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Tham số month phải có định dạng YYYY-MM.']];
+            }
+            $monthsCount = (int) ($query['months'] ?? 6);
+            $bankAccountId = $lockedBankId !== '' ? $lockedBankId : trim((string) ($query['bank_account_id'] ?? ''));
+            $data = $db->getMultiMonthAnalytics($month, $monthsCount, $bankAccountId, $lockedBankId !== '');
+            return ['status' => 200, 'data' => $data];
+        }
+
+        // GET /savings/overview — TPBank savings fund overview + saving goals
+        if ($method === 'GET' && $route === '/savings/overview') {
+            $savingsBankId = trim((string) ($config['savings_bank_account_id'] ?? ''));
+            return ['status' => 200, 'data' => $db->getSavingsOverview($savingsBankId)];
+        }
+
+        // POST /savings/sync — sync dedicated TPBank savings account from SePay API v2
+        if ($method === 'POST' && $route === '/savings/sync') {
+            $savingsBankId = trim((string) ($config['savings_bank_account_id'] ?? ''));
+            if ($savingsBankId === '') {
+                return [
+                    'status' => 400,
+                    'data' => [
+                        'error' => 'Chưa cấu hình SEPAY_SAVINGS_BANK_ACCOUNT_ID (ID tài khoản TPBank) trong file .env.',
+                    ],
+                ];
+            }
+
+            $freshAccounts = $sepayClient->fetchBankAccounts();
+            $matchedAccs = array_values(array_filter(
+                $freshAccounts,
+                static fn (array $a): bool => ($a['id'] ?? '') === $savingsBankId
+            ));
+            if (count($matchedAccs) > 0) {
+                $db->upsertBankAccounts($matchedAccs);
+            }
+
+            $daysBack = max(7, min(365, (int) ($body['days'] ?? 90)));
+            $dateFrom = date('Y-m-d 00:00:00', $nowTs - ($daysBack * 86400));
+            $dateTo = date('Y-m-d 23:59:59', $nowTs);
+            $txRes = $sepayClient->fetchTransactions([
+                'bank_account_id' => $savingsBankId,
+                'date_from' => $dateFrom,
+                'date_to' => $dateTo,
+                'max_pages' => 5,
+            ]);
+
+            // Mark TPBank savings transactions excluded from main spending stats by default
+            $savingsRows = [];
+            foreach ($txRes['transactions'] as $r) {
+                $r['exclude_from_stats'] = 1;
+                if (trim((string) ($r['reason'] ?? '')) === '') {
+                    $r['reason'] = ($r['transfer_type'] ?? 'in') === 'in'
+                        ? 'Nạp quỹ tiết kiệm TPBank'
+                        : 'Rút từ quỹ tiết kiệm TPBank';
+                }
+                $r['category'] = 'Đầu tư';
+                $savingsRows[] = $r;
+            }
+
+            $insertRes = $db->insertSepayTransactions($savingsRows);
+            $syncedAt = $formatNow();
+            $db->setSyncState('last_savings_sync_at', $syncedAt);
+
+            return [
+                'status' => 200,
+                'data' => [
+                    'synced_at' => $syncedAt,
+                    'inserted' => $insertRes['inserted'],
+                    'skipped' => $insertRes['skipped'],
+                    'overview' => $db->getSavingsOverview($savingsBankId),
+                ],
+            ];
+        }
+
+        // POST /savings/goals — create saving goal (jar)
+        if ($method === 'POST' && $route === '/savings/goals') {
+            $name = trim((string) ($body['name'] ?? ''));
+            if ($name === '' || mb_strlen($name, 'UTF-8') > 120) {
+                return ['status' => 400, 'data' => ['error' => 'Tên hũ tiết kiệm phải từ 1–120 ký tự.']];
+            }
+            $target = $parsePositiveIntVnd($body['target_amount'] ?? null);
+            if ($target === null) {
+                return ['status' => 400, 'data' => ['error' => 'Số tiền mục tiêu phải là số nguyên dương (VNĐ).']];
+            }
+            $targetDate = trim((string) ($body['target_date'] ?? ''));
+            if ($targetDate !== '' && preg_match($dayRe, $targetDate) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Ngày đích không hợp lệ (YYYY-MM-DD).']];
+            }
+            $created = $db->createSavingGoal([
+                'name' => $name,
+                'target_amount' => $target,
+                'target_date' => $targetDate !== '' ? $targetDate : null,
+                'note' => mb_substr(trim((string) ($body['note'] ?? '')), 0, 400, 'UTF-8'),
+            ]);
+            return ['status' => 201, 'data' => ['item' => $created]];
+        }
+
+        // POST /savings/goals/{id}/allocations — deposit or withdraw from a saving goal
+        if ($method === 'POST' && preg_match('#^/savings/goals/(\d+)/allocations$#', $route, $m) === 1) {
+            $goalId = (int) $m[1];
+            $entryType = strtolower(trim((string) ($body['entry_type'] ?? 'deposit')));
+            if ($entryType !== 'deposit' && $entryType !== 'withdraw') {
+                return ['status' => 400, 'data' => ['error' => 'Loại phân bổ chỉ nhận "deposit" hoặc "withdraw".']];
+            }
+            $amount = $parsePositiveIntVnd($body['amount'] ?? null);
+            if ($amount === null) {
+                return ['status' => 400, 'data' => ['error' => 'Số tiền phải là số nguyên dương (VNĐ).']];
+            }
+            $entryDate = $normalizeDateTime($body['entry_date'] ?? '') ?? $formatNow();
+            $txId = isset($body['transaction_id']) && (int) $body['transaction_id'] > 0 ? (int) $body['transaction_id'] : null;
+
+            $res = $db->addSavingAllocation($goalId, [
+                'entry_type' => $entryType,
+                'amount' => $amount,
+                'entry_date' => $entryDate,
+                'transaction_id' => $txId,
+                'note' => mb_substr(trim((string) ($body['note'] ?? '')), 0, 300, 'UTF-8'),
+            ]);
+            if ($res['error'] === 'not_found') {
+                return ['status' => 404, 'data' => ['error' => 'Không tìm thấy hũ tiết kiệm.']];
+            }
+            if ($res['error'] === 'exceeds_balance') {
+                return ['status' => 400, 'data' => ['error' => 'Số tiền rút vượt quá số dư hiện có trong hũ.']];
+            }
+            return ['status' => 201, 'data' => ['item' => $res['goal']]];
+        }
+
+        // PATCH/DELETE /savings/goals/{id}
+        if (preg_match('#^/savings/goals/(\d+)$#', $route, $m) === 1) {
+            $goalId = (int) $m[1];
+            if ($method === 'PATCH' || $method === 'PUT') {
+                $updates = [];
+                if (array_key_exists('name', $body)) {
+                    $nm = trim((string) $body['name']);
+                    if ($nm === '' || mb_strlen($nm, 'UTF-8') > 120) {
+                        return ['status' => 400, 'data' => ['error' => 'Tên hũ tiết kiệm phải từ 1–120 ký tự.']];
+                    }
+                    $updates['name'] = $nm;
+                }
+                if (array_key_exists('target_amount', $body)) {
+                    $t = $parsePositiveIntVnd($body['target_amount']);
+                    if ($t === null) {
+                        return ['status' => 400, 'data' => ['error' => 'Số tiền mục tiêu phải là số nguyên dương (VNĐ).']];
+                    }
+                    $updates['target_amount'] = $t;
+                }
+                if (array_key_exists('target_date', $body)) {
+                    $td = trim((string) ($body['target_date'] ?? ''));
+                    if ($td !== '' && preg_match($dayRe, $td) !== 1) {
+                        return ['status' => 400, 'data' => ['error' => 'Ngày đích không hợp lệ (YYYY-MM-DD).']];
+                    }
+                    $updates['target_date'] = $td !== '' ? $td : null;
+                }
+                if (array_key_exists('note', $body)) {
+                    $updates['note'] = mb_substr(trim((string) $body['note']), 0, 400, 'UTF-8');
+                }
+                $updated = $db->updateSavingGoal($goalId, $updates);
+                if ($updated === null) {
+                    return ['status' => 404, 'data' => ['error' => 'Không tìm thấy hũ tiết kiệm.']];
+                }
+                return ['status' => 200, 'data' => ['item' => $updated]];
+            }
+            if ($method === 'DELETE') {
+                if (!$db->deleteSavingGoal($goalId)) {
+                    return ['status' => 404, 'data' => ['error' => 'Không tìm thấy hũ tiết kiệm.']];
+                }
+                return ['status' => 200, 'data' => ['deleted' => true]];
+            }
+        }
+
+        // DELETE /savings/allocations/{id}
+        if ($method === 'DELETE' && preg_match('#^/savings/allocations/(\d+)$#', $route, $m) === 1) {
+            if (!$db->deleteSavingAllocation((int) $m[1])) {
+                return ['status' => 404, 'data' => ['error' => 'Không tìm thấy lịch sử nạp/rút hũ.']];
+            }
+            return ['status' => 200, 'data' => ['deleted' => true]];
+        }
+
+        // GET /paylater/plans — list BNPL / PayLater plans & summary
+        if ($method === 'GET' && $route === '/paylater/plans') {
+            $status = strtolower(trim((string) ($query['status'] ?? '')));
+            if ($status !== '' && $status !== 'open' && $status !== 'settled') {
+                return ['status' => 400, 'data' => ['error' => 'Tham số status chỉ nhận "open" hoặc "settled".']];
+            }
+            $res = $db->listPaylaterPlans($status, date('Y-m-d', $nowTs));
+            return ['status' => 200, 'data' => $res];
+        }
+
+        // POST /paylater/parse-image — upload image, enforce AI strict JSON response for preview
+        if ($method === 'POST' && $route === '/paylater/parse-image') {
+            $dataUrl = trim((string) ($body['image_data_url'] ?? ''));
+            if (preg_match('#^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=\s]+$#i', $dataUrl) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Ảnh tải lên phải là định dạng JPEG, PNG hoặc WebP (base64 data URL).']];
+            }
+            if (strlen($dataUrl) > 5_600_000) {
+                return ['status' => 413, 'data' => ['error' => 'Ảnh quá lớn (tối đa ~4MB sau khi nén). Vui lòng chọn ảnh nhỏ hơn.']];
+            }
+            $hint = trim((string) ($body['hint'] ?? ''));
+
+            $ai = $aiClient ?? new AiClient(
+                (string) ($config['ai_api_url'] ?? 'https://modelapi.vn/v1/chat/completions'),
+                (string) ($config['ai_api_key'] ?? ''),
+                (string) ($config['ai_model'] ?? 'claude-sonnet-5-5')
+            );
+            $extracted = $ai->extractPaylaterFromImage($dataUrl, $hint, date('Y-m-d', $nowTs));
+            return [
+                'status' => 200,
+                'data' => [
+                    'parsed' => $extracted['parsed'],
+                    'raw_json' => $extracted['raw_json'],
+                    'model' => $extracted['model'],
+                ],
+            ];
+        }
+
+        // POST /paylater/plans — save confirmed PayLater plan & installments to DB
+        if ($method === 'POST' && $route === '/paylater/plans') {
+            $title = trim((string) ($body['title'] ?? ''));
+            if ($title === '' || mb_strlen($title, 'UTF-8') > 180) {
+                return ['status' => 400, 'data' => ['error' => 'Tên khoản trả sau phải từ 1–180 ký tự.']];
+            }
+            $totalAmount = $parsePositiveIntVnd($body['total_amount'] ?? null);
+            if ($totalAmount === null) {
+                return ['status' => 400, 'data' => ['error' => 'Tổng số tiền phải là số nguyên dương (VNĐ).']];
+            }
+            $feeAmount = isset($body['fee_amount']) && $body['fee_amount'] !== '' && $body['fee_amount'] !== null
+                ? ($parsePositiveIntVnd($body['fee_amount']) ?? 0)
+                : 0;
+            $purchaseDate = trim((string) ($body['purchase_date'] ?? date('Y-m-d', $nowTs)));
+            if (preg_match($dayRe, $purchaseDate) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Ngày mua phải có định dạng YYYY-MM-DD.']];
+            }
+
+            $rawInst = is_array($body['installments'] ?? null) ? $body['installments'] : [];
+            $cleanInst = [];
+            $pNo = 1;
+            foreach ($rawInst as $inst) {
+                if (!is_array($inst)) {
+                    continue;
+                }
+                $amt = $parsePositiveIntVnd($inst['amount'] ?? null);
+                $due = trim((string) ($inst['due_date'] ?? ''));
+                if ($amt === null || preg_match($dayRe, $due) !== 1) {
+                    return ['status' => 400, 'data' => ['error' => "Kỳ trả #{$pNo} cần số tiền nguyên dương và ngày đến hạn YYYY-MM-DD."]];
+                }
+                $cleanInst[] = [
+                    'period_no' => isset($inst['period_no']) && (int) $inst['period_no'] > 0 ? (int) $inst['period_no'] : $pNo,
+                    'due_date' => $due,
+                    'amount' => $amt,
+                    'status' => strtolower(trim((string) ($inst['status'] ?? 'pending'))) === 'paid' ? 'paid' : 'pending',
+                ];
+                $pNo++;
+            }
+            if (count($cleanInst) === 0) {
+                return ['status' => 400, 'data' => ['error' => 'Cần ít nhất 1 kỳ thanh toán cho khoản trả sau.']];
+            }
+
+            $created = $db->createPaylaterPlan([
+                'provider' => mb_substr(trim((string) ($body['provider'] ?? 'Khác')) ?: 'Khác', 0, 80, 'UTF-8'),
+                'title' => $title,
+                'total_amount' => $totalAmount,
+                'fee_amount' => $feeAmount,
+                'purchase_date' => $purchaseDate,
+                'installments' => $cleanInst,
+                'raw_ai_json' => is_string($body['raw_ai_json'] ?? null) ? mb_substr($body['raw_ai_json'], 0, 8000, 'UTF-8') : '',
+                'note' => mb_substr(trim((string) ($body['note'] ?? '')), 0, 400, 'UTF-8'),
+            ]);
+            return ['status' => 201, 'data' => ['item' => $created]];
+        }
+
+        // POST /paylater/installments/{id}/status — mark installment paid/pending
+        if ($method === 'POST' && preg_match('#^/paylater/installments/(\d+)/status$#', $route, $m) === 1) {
+            $instId = (int) $m[1];
+            $status = strtolower(trim((string) ($body['status'] ?? 'paid')));
+            if ($status !== 'paid' && $status !== 'pending') {
+                return ['status' => 400, 'data' => ['error' => 'Trạng thái kỳ trả chỉ nhận "paid" hoặc "pending".']];
+            }
+            $txId = isset($body['transaction_id']) && (int) $body['transaction_id'] > 0 ? (int) $body['transaction_id'] : null;
+            $updatedPlan = $db->markPaylaterInstallmentStatus($instId, $status, $formatNow(), $txId);
+            if ($updatedPlan === null) {
+                return ['status' => 404, 'data' => ['error' => 'Không tìm thấy kỳ trả sau.']];
+            }
+            return ['status' => 200, 'data' => ['item' => $updatedPlan]];
+        }
+
+        // DELETE /paylater/plans/{id}
+        if ($method === 'DELETE' && preg_match('#^/paylater/plans/(\d+)$#', $route, $m) === 1) {
+            if (!$db->deletePaylaterPlan((int) $m[1])) {
+                return ['status' => 404, 'data' => ['error' => 'Không tìm thấy khoản trả sau.']];
+            }
+            return ['status' => 200, 'data' => ['deleted' => true]];
+        }
+
+        // GET /categories & POST /categories & DELETE /categories/{id} — custom categories
+        if ($method === 'GET' && $route === '/categories') {
+            return [
+                'status' => 200,
+                'data' => [
+                    'all' => $db->listAllCategories(),
+                    'custom' => $db->listCustomCategories(),
+                ],
+            ];
+        }
+        if ($method === 'POST' && $route === '/categories') {
+            $name = trim((string) ($body['name'] ?? ''));
+            if ($name === '' || mb_strlen($name, 'UTF-8') > 60) {
+                return ['status' => 400, 'data' => ['error' => 'Tên danh mục phải từ 1–60 ký tự.']];
+            }
+            $created = $db->addCustomCategory($name);
+            return ['status' => 201, 'data' => ['item' => $created, 'all' => $db->listAllCategories()]];
+        }
+        if ($method === 'DELETE' && preg_match('#^/categories/(\d+)$#', $route, $m) === 1) {
+            if (!$db->deleteCustomCategory((int) $m[1])) {
+                return ['status' => 404, 'data' => ['error' => 'Không tìm thấy danh mục tùy biến.']];
+            }
+            return ['status' => 200, 'data' => ['deleted' => true, 'all' => $db->listAllCategories()]];
+        }
+
+        // POST /ai/suggest-annotations — AI batch suggestion for unannotated transactions
+        if ($method === 'POST' && $route === '/ai/suggest-annotations') {
+            $month = trim((string) ($body['month'] ?? date('Y-m', $nowTs)));
+            if (preg_match($monthRe, $month) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Tháng phải có định dạng YYYY-MM.']];
+            }
+            $bankAccountId = $lockedBankId !== '' ? $lockedBankId : trim((string) ($body['bank_account_id'] ?? ''));
+            $unannotatedTxs = $db->listTransactions([
+                'month' => $month,
+                'bankAccountId' => $bankAccountId,
+                'includeManual' => $lockedBankId !== '',
+                'onlyUnannotated' => true,
+                'limit' => 20,
+            ]);
+            if (count($unannotatedTxs) === 0) {
+                return ['status' => 200, 'data' => ['suggestions' => [], 'total' => 0]];
+            }
+            $ai = $aiClient ?? new AiClient(
+                (string) ($config['ai_api_url'] ?? 'https://modelapi.vn/v1/chat/completions'),
+                (string) ($config['ai_api_key'] ?? ''),
+                (string) ($config['ai_model'] ?? 'claude-sonnet-5-5')
+            );
+            $suggestions = $ai->suggestTransactionAnnotations($unannotatedTxs, $db->listAllCategories());
+            return ['status' => 200, 'data' => ['suggestions' => $suggestions, 'total' => count($suggestions)]];
         }
 
         // GET /debts

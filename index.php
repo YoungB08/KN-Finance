@@ -119,6 +119,18 @@ header('Referrer-Policy: same-origin');
               <span>Quy tắc</span>
             </button>
 
+            <a href="budgets.php" class="btn-glass btn-link-reset" title="Ngân sách tháng, Hóa đơn &amp; Biểu đồ">
+              <span>Ngân sách</span>
+            </a>
+
+            <a href="savings.php" class="btn-glass btn-link-reset" title="Quỹ Tiết Kiệm TPBank &amp; Hũ mục tiêu">
+              <span>Tiết kiệm</span>
+            </a>
+
+            <a href="paylater.php" class="btn-glass btn-link-reset" title="Quản lý Trả sau bằng AI đọc ảnh">
+              <span>Trả sau</span>
+            </a>
+
             <a href="debts.php" class="btn-glass btn-link-reset" title="Mở trang Sổ ghi nợ">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" />
@@ -273,6 +285,7 @@ header('Referrer-Policy: same-origin');
               <button type="button" class="chip" data-filter="out">Tiền ra</button>
               <button type="button" class="chip" data-filter="in">Tiền vào</button>
               <button type="button" class="chip" data-filter="unannotated">Chưa có lý do</button>
+              <button type="button" id="aiSuggestBtn" class="chip" title="Nhờ AI gợi ý lý do &amp; danh mục cho các GD chưa gắn lý do">✨ AI gợi ý</button>
             </div>
           </div>
 
@@ -405,9 +418,22 @@ header('Referrer-Policy: same-origin');
             />
           </div>
 
-          <div class="field">
-            <label for="txCategorySelect" class="field-label">Danh mục</label>
-            <select id="txCategorySelect" class="select-glass full-width"></select>
+          <div class="form-row-2">
+            <div class="field">
+              <label for="txCategorySelect" class="field-label">Danh mục</label>
+              <select id="txCategorySelect" class="select-glass full-width"></select>
+            </div>
+
+            <div class="field">
+              <label for="txTagsInput" class="field-label">Thẻ #tag sự kiện (tùy chọn)</label>
+              <input
+                type="text"
+                id="txTagsInput"
+                class="input-glass font-metric"
+                placeholder="VD: #du-lich #cong-tac"
+                maxlength="160"
+              />
+            </div>
           </div>
 
           <div class="field">
@@ -621,6 +647,17 @@ header('Referrer-Policy: same-origin');
             <span id="rulesCountBadge" class="font-metric breakdown-count">0 quy tắc</span>
           </div>
           <div id="rulesList" class="rules-list" aria-live="polite"></div>
+        </div>
+
+        <div class="debt-history-block">
+          <div class="breakdown-head">
+            <h3 class="breakdown-title">Danh mục tùy biến</h3>
+            <span class="section-subtitle">Thêm danh mục riêng ngoài 13 danh mục mặc định</span>
+          </div>
+          <div class="link-debt-controls">
+            <input type="text" id="customCategoryInput" class="input-glass" placeholder="VD: Thú cưng, Quà tặng, Từ thiện..." maxlength="60" />
+            <button type="button" id="addCustomCategoryBtn" class="btn-glass btn-sm">+ Thêm danh mục</button>
+          </div>
         </div>
 
         <div class="dialog-footer">

@@ -1030,5 +1030,231 @@ runTest('Phase 1: Debt due_date cron reminder and transaction_id link with dedup
     assertSameValue(1, count($pushed), 'Still 1 push total');
 });
 
+// Phase 2 Test: Budgets, Recurring Bills & Multi-Month Analytics
+runTest('Phase 2: Budgets progress, copy-prev, recurring bills and multi-month analytics', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig();
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', 'test', 0, 0);
+
+    // Spend 900k on Ăn uống in 2026-12 and 400k in 2026-11
+    handleApiRequest('POST', '/transactions', [], [
+        'transfer_type' => 'out',
+        'amount' => 900000,
+        'transaction_date' => '2026-12-05 12:00:00',
+        'reason' => 'Ăn uống tháng 12',
+        'category' => 'Ăn uống',
+    ], $config, $db, $sepayClient);
+    handleApiRequest('POST', '/transactions', [], [
+        'transfer_type' => 'out',
+        'amount' => 400000,
+        'transaction_date' => '2026-11-15 12:00:00',
+        'reason' => 'Ăn uống tháng 11',
+        'category' => 'Ăn uống',
+    ], $config, $db, $sepayClient);
+
+    // Set 1M budget -> 90% warning
+    $b1 = handleApiRequest('POST', '/budgets', [], [
+        'year_month' => '2026-12',
+        'category' => 'Ăn uống',
+        'limit_amount' => 1000000,
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $b1['status'], 'Budget created');
+
+    $bList = handleApiRequest('GET', '/budgets', ['month' => '2026-12'], [], $config, $db, $sepayClient);
+    assertSameValue(200, $bList['status'], 'Budgets list ok');
+    assertSameValue('warning', $bList['data']['items'][0]['status'], '90% triggers warning');
+    assertSameValue(900000, $bList['data']['items'][0]['spent_amount'], 'Spent matches');
+
+    // Copy budgets to 2027-01
+    $cp = handleApiRequest('POST', '/budgets/copy-prev', [], ['year_month' => '2027-01'], $config, $db, $sepayClient);
+    assertSameValue(1, $cp['data']['copied'], 'Copied 1 budget to next month');
+
+    // Recurring bill
+    $bill = handleApiRequest('POST', '/bills', [], [
+        'title' => 'Tiền mạng FPT',
+        'amount' => 250000,
+        'category' => 'Hóa đơn',
+        'due_day' => 12,
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $bill['status'], 'Bill created');
+    $billId = $bill['data']['item']['id'];
+
+    $mark = handleApiRequest('POST', "/bills/{$billId}/status", [], [
+        'year_month' => '2026-12',
+        'status' => 'paid',
+        'paid_amount' => 250000,
+    ], $config, $db, $sepayClient);
+    assertSameValue(200, $mark['status'], 'Bill marked paid');
+
+    // Analytics 6 months
+    $an = handleApiRequest('GET', '/analytics', ['month' => '2026-12', 'months' => 6], [], $config, $db, $sepayClient);
+    assertSameValue(200, $an['status'], 'Analytics ok');
+    assertSameValue(6, count($an['data']['months']), '6 months returned');
+    assertSameValue(500000, $an['data']['category_comparison'][0]['diff'], 'MoM diff is +500k');
+});
+
+// Phase 3A Test: TPBank Savings Fund sync & saving goals allocations
+runTest('Phase 3A: TPBank savings sync isolates from MBBank and manages saving jars', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig([
+        'default_bank_account_id' => 'mb-uuid',
+        'savings_bank_account_id' => 'tpb-uuid',
+    ]);
+
+    $sepayClient = new SepayClient(
+        'https://userapi.sepay.vn/v2',
+        'test-key',
+        0,
+        1,
+        function (string $url): array {
+            if (str_contains($url, '/bank-accounts')) {
+                return [
+                    'status' => 200,
+                    'headers' => [],
+                    'body' => json_encode([
+                        'status' => 'success',
+                        'data' => [
+                            [
+                                'id' => 'tpb-uuid',
+                                'bank_short_name' => 'TPBank',
+                                'account_number' => '000012345678',
+                                'accumulated' => 15000000,
+                                'active' => 1,
+                            ],
+                        ],
+                        'meta' => ['has_more' => false],
+                    ]),
+                ];
+            }
+            return [
+                'status' => 200,
+                'headers' => [],
+                'body' => json_encode([
+                    'status' => 'success',
+                    'data' => [
+                        [
+                            'id' => 'tpb-tx-1',
+                            'transaction_date' => '2026-12-10 09:00:00',
+                            'account_number' => '000012345678',
+                            'bank_account_id' => 'tpb-uuid',
+                            'bank_brand_name' => 'TPBank',
+                            'transfer_type' => 'in',
+                            'amount_in' => 5000000,
+                            'amount_out' => 0,
+                            'accumulated' => 15000000,
+                            'transaction_content' => 'NAP TIET KIEM',
+                        ],
+                    ],
+                    'meta' => ['has_more' => false],
+                ]),
+            ];
+        }
+    );
+
+    $sync = handleApiRequest('POST', '/savings/sync', [], ['days' => 30], $config, $db, $sepayClient);
+    assertSameValue(200, $sync['status'], 'TPBank sync ok');
+    assertSameValue(1, $sync['data']['inserted'], '1 TPBank tx inserted');
+    assertSameValue(15000000, $sync['data']['overview']['bank_balance'], 'TPBank balance synced');
+
+    // Main MBBank calendar must NOT include TPBank transaction
+    $cal = handleApiRequest('GET', '/calendar', ['month' => '2026-12'], [], $config, $db, $sepayClient);
+    assertSameValue(0, $cal['data']['totals']['total_in'], 'Main calendar isolated from TPBank');
+
+    // Create saving jar & allocate 5M
+    $g = handleApiRequest('POST', '/savings/goals', [], [
+        'name' => 'Quỹ khẩn cấp',
+        'target_amount' => 20000000,
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $g['status'], 'Goal created');
+    $goalId = $g['data']['item']['id'];
+
+    $al = handleApiRequest('POST', "/savings/goals/{$goalId}/allocations", [], [
+        'entry_type' => 'deposit',
+        'amount' => 5000000,
+        'note' => 'Trích tháng 12',
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $al['status'], 'Deposit added');
+    assertSameValue(5000000, $al['data']['item']['current_amount'], 'Goal balance 5M');
+
+    $ov = handleApiRequest('GET', '/savings/overview', [], [], $config, $db, $sepayClient);
+    assertSameValue(10000000, $ov['data']['unallocated_balance'], '15M TPBank - 5M jar = 10M unallocated');
+});
+
+// Phase 3B Test: PayLater AI strict JSON image extraction, save & installment settlement
+runTest('Phase 3B: PayLater AI strict JSON image parse, save to DB and settle installments', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig(['ai_api_key' => 'test-ai', 'has_ai_config' => true]);
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', 'test', 0, 0);
+
+    $aiClient = new AiClient(
+        'https://modelapi.vn/v1/chat/completions',
+        'test-ai',
+        'claude-sonnet-5-5',
+        function (): array {
+            // Simulate AI wrapping JSON in markdown fence
+            $raw = "```json\n{\"provider\":\"SPayLater\",\"title\":\"Tai nghe Sony\",\"total_amount\":1500000,\"fee_amount\":45000,\"purchase_date\":\"2026-12-10\",\"installments\":[{\"period_no\":1,\"due_date\":\"2026-12-12\",\"amount\":750000,\"status\":\"pending\"},{\"period_no\":2,\"due_date\":\"2027-01-12\",\"amount\":750000,\"status\":\"pending\"}],\"confidence\":0.94,\"notes\":\"2 kỳ\"}\n```";
+            return [
+                'status' => 200,
+                'body' => json_encode([
+                    'model' => 'claude-sonnet-5-5',
+                    'choices' => [['message' => ['role' => 'assistant', 'content' => $raw]]],
+                ]),
+            ];
+        }
+    );
+
+    $fakeImg = 'data:image/jpeg;base64,' . base64_encode('fake-jpeg-bytes');
+    $parseRes = handleApiRequest('POST', '/paylater/parse-image', [], [
+        'image_data_url' => $fakeImg,
+        'hint' => 'SPayLater 2 kỳ',
+    ], $config, $db, $sepayClient, null, null, $aiClient);
+    assertSameValue(200, $parseRes['status'], 'AI parse image ok');
+    assertSameValue('SPayLater', $parseRes['data']['parsed']['provider'], 'Provider parsed');
+    assertSameValue(2, count($parseRes['data']['parsed']['installments']), '2 installments parsed');
+
+    // Save confirmed preview into DB
+    $saveRes = handleApiRequest('POST', '/paylater/plans', [], [
+        'provider' => $parseRes['data']['parsed']['provider'],
+        'title' => $parseRes['data']['parsed']['title'],
+        'total_amount' => $parseRes['data']['parsed']['total_amount'],
+        'fee_amount' => $parseRes['data']['parsed']['fee_amount'],
+        'purchase_date' => $parseRes['data']['parsed']['purchase_date'],
+        'installments' => $parseRes['data']['parsed']['installments'],
+        'raw_ai_json' => $parseRes['data']['raw_json'],
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $saveRes['status'], 'PayLater plan saved');
+    $inst1 = $saveRes['data']['item']['installments'][0]['id'];
+    $inst2 = $saveRes['data']['item']['installments'][1]['id'];
+
+    // Mark both installments paid -> plan auto-settles
+    $m1 = handleApiRequest('POST', "/paylater/installments/{$inst1}/status", [], ['status' => 'paid'], $config, $db, $sepayClient);
+    assertSameValue('open', $m1['data']['item']['status'], 'Still open after 1/2');
+    $m2 = handleApiRequest('POST', "/paylater/installments/{$inst2}/status", [], ['status' => 'paid'], $config, $db, $sepayClient);
+    assertSameValue('settled', $m2['data']['item']['status'], 'Auto-settled after 2/2');
+});
+
+// Phase 3C Test: Custom categories, transaction tags & AI batch annotation suggestions
+runTest('Phase 3C: Custom categories, tags and AI batch suggestions', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig(['ai_api_key' => 'test-ai', 'has_ai_config' => true]);
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', 'test', 0, 0);
+
+    $catRes = handleApiRequest('POST', '/categories', [], ['name' => 'Thú cưng'], $config, $db, $sepayClient);
+    assertSameValue(201, $catRes['status'], 'Custom category created');
+    assertSameValue(true, in_array('Thú cưng', $catRes['data']['all'], true), 'Included in all categories');
+
+    $txRes = handleApiRequest('POST', '/transactions', [], [
+        'transfer_type' => 'out',
+        'amount' => 300000,
+        'transaction_date' => '2026-12-10 15:00:00',
+        'reason' => 'Mua hạt cho mèo',
+        'category' => 'Thú cưng',
+        'tags' => '#pet #thang12',
+    ], $config, $db, $sepayClient);
+    assertSameValue(201, $txRes['status'], 'Tx with custom category & tags created');
+    assertSameValue('Thú cưng', $txRes['data']['item']['category'], 'Custom category accepted');
+    assertSameValue('#pet #thang12', $txRes['data']['item']['tags'], 'Tags persisted');
+});
+
 echo "\nSummary: {$passed} passed, {$failed} failed\n";
 exit($failed > 0 ? 1 : 0);

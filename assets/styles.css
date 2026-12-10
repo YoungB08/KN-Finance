@@ -2138,3 +2138,134 @@ textarea:focus-visible,
   align-items: center;
   gap: 0.4rem;
 }
+
+
+/* Phase 2 & 3: Budgets, Analytics SVG, TPBank Savings & PayLater AI Upload */
+.inline-form-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.6rem;
+  align-items: center;
+}
+
+@media (min-width: 640px) {
+  .inline-form-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  }
+}
+
+.budgets-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.budget-item {
+  padding: 0.85rem 1rem;
+  border-radius: var(--radius-xl);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.budget-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.budget-fill-ok {
+  background: linear-gradient(90deg, #10b981, #34d399);
+}
+
+.budget-fill-warning {
+  background: linear-gradient(90deg, #f59e0b, #fbbf24);
+}
+
+.budget-fill-exceeded {
+  background: linear-gradient(90deg, #e11d48, #ff2e55);
+}
+
+.trend-chart-box {
+  width: 100%;
+  overflow-x: auto;
+  padding: 0.5rem 0;
+}
+
+.trend-svg {
+  width: 100%;
+  min-width: 24rem;
+  height: auto;
+  display: block;
+}
+
+.upload-dropzone {
+  border: 1.5px dashed var(--border-strong);
+  border-radius: var(--radius-2xl, 1rem);
+  padding: 1rem;
+  background: rgba(255, 255, 255, 0.025);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.75rem;
+  text-align: center;
+}
+
+.upload-dropzone-label {
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.upload-dropzone-label strong {
+  font-size: 0.9rem;
+  color: var(--text-primary);
+}
+
+.upload-dropzone-label span {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.upload-preview-img {
+  max-width: 100%;
+  max-height: 15rem;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--border-subtle);
+  object-fit: contain;
+}
+
+.paylater-preview-form {
+  margin-top: 0.5rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.installments-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.installment-edit-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr) auto auto;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+@media (max-width: 639px) {
+  .installment-edit-row {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.inst-period-lbl {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}

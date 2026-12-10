@@ -171,10 +171,114 @@ final class FinanceDb
             );
 
             CREATE INDEX IF NOT EXISTS idx_rules_active_prio ON category_rules (active, priority ASC, id ASC);
+
+            CREATE TABLE IF NOT EXISTS budgets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                year_month TEXT NOT NULL,
+                category TEXT NOT NULL,
+                limit_amount INTEGER NOT NULL CHECK (limit_amount > 0),
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(year_month, category)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_budgets_ym ON budgets (year_month);
+
+            CREATE TABLE IF NOT EXISTS recurring_bills (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                amount INTEGER NOT NULL CHECK (amount > 0),
+                category TEXT NOT NULL DEFAULT 'Hóa đơn',
+                due_day INTEGER NOT NULL CHECK (due_day >= 1 AND due_day <= 31),
+                note TEXT NOT NULL DEFAULT '',
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS recurring_bill_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bill_id INTEGER NOT NULL,
+                year_month TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'paid' CHECK (status IN ('paid', 'skipped')),
+                paid_amount INTEGER NOT NULL DEFAULT 0,
+                paid_at TEXT NOT NULL,
+                transaction_id INTEGER,
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(bill_id, year_month),
+                FOREIGN KEY (bill_id) REFERENCES recurring_bills(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_bill_logs_ym ON recurring_bill_logs (year_month);
+
+            CREATE TABLE IF NOT EXISTS saving_goals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                target_amount INTEGER NOT NULL CHECK (target_amount > 0),
+                target_date TEXT,
+                note TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'completed')),
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS saving_allocations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                goal_id INTEGER NOT NULL,
+                entry_type TEXT NOT NULL CHECK (entry_type IN ('deposit', 'withdraw')),
+                amount INTEGER NOT NULL CHECK (amount > 0),
+                entry_date TEXT NOT NULL,
+                transaction_id INTEGER,
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                FOREIGN KEY (goal_id) REFERENCES saving_goals(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_saving_alloc_goal ON saving_allocations (goal_id, entry_date DESC);
+
+            CREATE TABLE IF NOT EXISTS paylater_plans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL DEFAULT 'Khác',
+                title TEXT NOT NULL,
+                total_amount INTEGER NOT NULL CHECK (total_amount > 0),
+                fee_amount INTEGER NOT NULL DEFAULT 0,
+                installments_count INTEGER NOT NULL DEFAULT 1,
+                purchase_date TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'settled')),
+                raw_ai_json TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS paylater_installments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                plan_id INTEGER NOT NULL,
+                period_no INTEGER NOT NULL DEFAULT 1,
+                due_date TEXT NOT NULL,
+                amount INTEGER NOT NULL CHECK (amount > 0),
+                status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'paid')),
+                paid_at TEXT,
+                transaction_id INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                FOREIGN KEY (plan_id) REFERENCES paylater_plans(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_paylater_inst_plan ON paylater_installments (plan_id, period_no ASC);
+            CREATE INDEX IF NOT EXISTS idx_paylater_inst_due ON paylater_installments (status, due_date ASC);
+
+            CREATE TABLE IF NOT EXISTS custom_categories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
         ");
 
         // Backward-compatible additive migrations for existing production SQLite databases
         $this->ensureColumn('transactions', 'exclude_from_stats', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn('transactions', 'tags', "TEXT NOT NULL DEFAULT ''");
         $this->ensureColumn('debts', 'due_date', 'TEXT');
         $this->ensureColumn('debt_payments', 'transaction_id', 'INTEGER');
 
@@ -401,8 +505,8 @@ final class FinanceDb
                 source, sepay_id, bank_account_id, bank_brand_name, account_last4,
                 transfer_type, amount, accumulated, transaction_date, tx_day,
                 transaction_content, reference_number, payment_code, reason, category, note,
-                exclude_from_stats
-            ) VALUES ('manual', NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, '', '', ?, ?, ?, ?)
+                exclude_from_stats, tags
+            ) VALUES ('manual', NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, '', '', ?, ?, ?, ?, ?)
         ");
 
         $transferType = (string) $data['transfer_type'];
@@ -419,6 +523,7 @@ final class FinanceDb
             (string) ($data['category'] ?? ($transferType === 'in' ? 'Thu nhập' : 'Khác')),
             (string) ($data['note'] ?? ''),
             !empty($data['exclude_from_stats']) ? 1 : 0,
+            trim((string) ($data['tags'] ?? '')),
         ]);
 
         return $this->getTransactionById((int) $this->pdo->lastInsertId());
@@ -433,7 +538,7 @@ final class FinanceDb
             SELECT id, source, sepay_id, bank_account_id, bank_brand_name, account_last4,
                    transfer_type, amount, accumulated, transaction_date, tx_day,
                    transaction_content, reference_number, payment_code, reason, category, note,
-                   exclude_from_stats, created_at, updated_at
+                   exclude_from_stats, tags, created_at, updated_at
             FROM transactions
             WHERE id = ?
         ');
@@ -456,11 +561,14 @@ final class FinanceDb
         $nextExclude = array_key_exists('exclude_from_stats', $updates)
             ? (!empty($updates['exclude_from_stats']) ? 1 : 0)
             : (int) ($existing['exclude_from_stats'] ?? 0);
+        $nextTags = array_key_exists('tags', $updates)
+            ? trim((string) $updates['tags'])
+            : (string) ($existing['tags'] ?? '');
 
         if ($existing['source'] === 'sepay') {
             $stmt = $this->pdo->prepare("
                 UPDATE transactions
-                SET reason = ?, category = ?, note = ?, exclude_from_stats = ?, updated_at = datetime('now')
+                SET reason = ?, category = ?, note = ?, exclude_from_stats = ?, tags = ?, updated_at = datetime('now')
                 WHERE id = ?
             ");
             $stmt->execute([
@@ -468,6 +576,7 @@ final class FinanceDb
                 array_key_exists('category', $updates) ? (string) $updates['category'] : (string) $existing['category'],
                 array_key_exists('note', $updates) ? (string) $updates['note'] : (string) $existing['note'],
                 $nextExclude,
+                $nextTags,
                 $id,
             ]);
         } else {
@@ -480,7 +589,7 @@ final class FinanceDb
                 UPDATE transactions
                 SET transfer_type = ?, amount = ?, transaction_date = ?, tx_day = ?,
                     transaction_content = ?, bank_brand_name = ?, reason = ?,
-                    category = ?, note = ?, exclude_from_stats = ?, updated_at = datetime('now')
+                    category = ?, note = ?, exclude_from_stats = ?, tags = ?, updated_at = datetime('now')
                 WHERE id = ?
             ");
             $stmt->execute([
@@ -494,6 +603,7 @@ final class FinanceDb
                 array_key_exists('category', $updates) ? (string) $updates['category'] : (string) $existing['category'],
                 array_key_exists('note', $updates) ? (string) $updates['note'] : (string) $existing['note'],
                 $nextExclude,
+                $nextTags,
                 $id,
             ]);
         }
@@ -662,8 +772,8 @@ final class FinanceDb
 
         if ($q !== '') {
             $pattern = '%' . $q . '%';
-            $conditions[] = '(reason LIKE ? OR transaction_content LIKE ? OR category LIKE ? OR note LIKE ? OR reference_number LIKE ?)';
-            array_push($params, $pattern, $pattern, $pattern, $pattern, $pattern);
+            $conditions[] = '(reason LIKE ? OR transaction_content LIKE ? OR category LIKE ? OR note LIKE ? OR reference_number LIKE ? OR tags LIKE ?)';
+            array_push($params, $pattern, $pattern, $pattern, $pattern, $pattern, $pattern);
         }
 
         $whereClause = count($conditions) > 0 ? 'WHERE ' . implode(' AND ', $conditions) : '';
@@ -673,7 +783,7 @@ final class FinanceDb
             SELECT id, source, sepay_id, bank_account_id, bank_brand_name, account_last4,
                    transfer_type, amount, accumulated, transaction_date, tx_day,
                    transaction_content, reference_number, payment_code, reason, category, note,
-                   exclude_from_stats, created_at, updated_at
+                   exclude_from_stats, tags, created_at, updated_at
             FROM transactions
             {$whereClause}
             ORDER BY transaction_date DESC, id DESC
@@ -1397,6 +1507,958 @@ final class FinanceDb
         return ['matched' => $matched, 'updated' => $updated, 'dry_run' => $dryRun];
     }
 
+    // =========================================================================
+    // PHASE 2: BUDGETS, RECURRING BILLS & MULTI-MONTH ANALYTICS
+    // =========================================================================
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    public function listBudgetsWithProgress(string $yearMonth, string $bankAccountId = '', bool $includeManual = false): array
+    {
+        $stmt = $this->pdo->prepare('
+            SELECT id, year_month, category, limit_amount, created_at, updated_at
+            FROM budgets
+            WHERE year_month = ?
+            ORDER BY category ASC
+        ');
+        $stmt->execute([$yearMonth]);
+        $rows = $stmt->fetchAll();
+
+        $summary = $this->getMonthSummary($yearMonth, $bankAccountId, $includeManual);
+        $spentByCat = [];
+        foreach ($summary['categories'] as $c) {
+            $spentByCat[(string) $c['category']] = (int) $c['total_out'];
+        }
+
+        $items = [];
+        foreach ($rows as $row) {
+            $cat = (string) $row['category'];
+            $limit = (int) $row['limit_amount'];
+            $spent = $spentByCat[$cat] ?? 0;
+            $pct = $limit > 0 ? round(($spent / $limit) * 100, 1) : 0.0;
+            $status = $pct >= 100.0 ? 'exceeded' : ($pct >= 80.0 ? 'warning' : 'ok');
+
+            $items[] = [
+                'id' => (int) $row['id'],
+                'year_month' => (string) $row['year_month'],
+                'category' => $cat,
+                'limit_amount' => $limit,
+                'spent_amount' => $spent,
+                'remaining_amount' => $limit - $spent,
+                'percent' => $pct,
+                'status' => $status,
+                'created_at' => (string) $row['created_at'],
+                'updated_at' => (string) $row['updated_at'],
+            ];
+        }
+        return $items;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function upsertBudget(string $yearMonth, string $category, int $limitAmount): ?array
+    {
+        $stmt = $this->pdo->prepare("
+            INSERT INTO budgets (year_month, category, limit_amount, updated_at)
+            VALUES (?, ?, ?, datetime('now'))
+            ON CONFLICT(year_month, category) DO UPDATE SET
+                limit_amount = excluded.limit_amount,
+                updated_at = datetime('now')
+        ");
+        $stmt->execute([$yearMonth, $category, $limitAmount]);
+
+        $sel = $this->pdo->prepare('SELECT id, year_month, category, limit_amount, created_at, updated_at FROM budgets WHERE year_month = ? AND category = ?');
+        $sel->execute([$yearMonth, $category]);
+        $row = $sel->fetch();
+        if ($row === false) {
+            return null;
+        }
+        return [
+            'id' => (int) $row['id'],
+            'year_month' => (string) $row['year_month'],
+            'category' => (string) $row['category'],
+            'limit_amount' => (int) $row['limit_amount'],
+            'created_at' => (string) $row['created_at'],
+            'updated_at' => (string) $row['updated_at'],
+        ];
+    }
+
+    public function deleteBudget(int $id): bool
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM budgets WHERE id = ?');
+        $stmt->execute([$id]);
+        return $stmt->rowCount() > 0;
+    }
+
+    public function copyBudgetsFromPreviousMonth(string $targetYearMonth): int
+    {
+        $dt = DateTimeImmutable::createFromFormat('Y-m-d', $targetYearMonth . '-01');
+        if ($dt === false) {
+            return 0;
+        }
+        $prevYm = $dt->modify('-1 month')->format('Y-m');
+        $stmt = $this->pdo->prepare('
+            INSERT OR IGNORE INTO budgets (year_month, category, limit_amount)
+            SELECT ?, category, limit_amount
+            FROM budgets
+            WHERE year_month = ?
+        ');
+        $stmt->execute([$targetYearMonth, $prevYm]);
+        return $stmt->rowCount();
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    public function listRecurringBillsForMonth(string $yearMonth, ?string $todayYmd = null): array
+    {
+        $stmt = $this->pdo->prepare('
+            SELECT b.id, b.title, b.amount, b.category, b.due_day, b.note, b.active,
+                   b.created_at, b.updated_at,
+                   l.id AS log_id, l.status AS log_status, l.paid_amount, l.paid_at,
+                   l.transaction_id AS log_transaction_id, l.note AS log_note
+            FROM recurring_bills b
+            LEFT JOIN recurring_bill_logs l ON l.bill_id = b.id AND l.year_month = ?
+            ORDER BY b.active DESC, b.due_day ASC, b.id ASC
+        ');
+        $stmt->execute([$yearMonth]);
+
+        $todayStr = $todayYmd ?? date('Y-m-d');
+        $todayTs = strtotime($todayStr . ' 00:00:00');
+        $ymDt = DateTimeImmutable::createFromFormat('Y-m-d', $yearMonth . '-01');
+        $lastDayOfMonth = $ymDt !== false ? (int) $ymDt->format('t') : 28;
+
+        $items = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $dueDay = (int) $row['due_day'];
+            $clampedDay = min($dueDay, $lastDayOfMonth);
+            $dueDate = sprintf('%s-%02d', $yearMonth, $clampedDay);
+            $paidStatus = $row['log_status'] !== null ? (string) $row['log_status'] : 'pending';
+            $dueState = 'ok';
+            $daysUntil = null;
+
+            if ($paidStatus === 'pending' && !empty($row['active']) && $todayTs !== false) {
+                $dueTs = strtotime($dueDate . ' 00:00:00');
+                if ($dueTs !== false) {
+                    $daysUntil = (int) round(($dueTs - $todayTs) / 86400);
+                    if ($daysUntil < 0) {
+                        $dueState = 'overdue';
+                    } elseif ($daysUntil <= 3) {
+                        $dueState = 'due_soon';
+                    }
+                }
+            }
+
+            $items[] = [
+                'id' => (int) $row['id'],
+                'title' => (string) $row['title'],
+                'amount' => (int) $row['amount'],
+                'category' => (string) $row['category'],
+                'due_day' => $dueDay,
+                'due_date' => $dueDate,
+                'note' => (string) $row['note'],
+                'active' => (int) $row['active'],
+                'month_status' => $paidStatus,
+                'due_state' => $dueState,
+                'days_until_due' => $daysUntil,
+                'paid_amount' => $row['paid_amount'] !== null ? (int) $row['paid_amount'] : 0,
+                'paid_at' => $row['paid_at'] !== null ? (string) $row['paid_at'] : null,
+                'transaction_id' => $row['log_transaction_id'] !== null ? (int) $row['log_transaction_id'] : null,
+                'created_at' => (string) $row['created_at'],
+                'updated_at' => (string) $row['updated_at'],
+            ];
+        }
+
+        return $items;
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     * @return array<string, mixed>|null
+     */
+    public function createRecurringBill(array $data): ?array
+    {
+        $stmt = $this->pdo->prepare('
+            INSERT INTO recurring_bills (title, amount, category, due_day, note, active)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ');
+        $stmt->execute([
+            trim((string) $data['title']),
+            (int) $data['amount'],
+            (string) ($data['category'] ?? 'Hóa đơn'),
+            max(1, min(31, (int) $data['due_day'])),
+            trim((string) ($data['note'] ?? '')),
+            array_key_exists('active', $data) ? (!empty($data['active']) ? 1 : 0) : 1,
+        ]);
+        $id = (int) $this->pdo->lastInsertId();
+        $sel = $this->pdo->prepare('SELECT * FROM recurring_bills WHERE id = ?');
+        $sel->execute([$id]);
+        $row = $sel->fetch();
+        return $row === false ? null : [
+            'id' => (int) $row['id'],
+            'title' => (string) $row['title'],
+            'amount' => (int) $row['amount'],
+            'category' => (string) $row['category'],
+            'due_day' => (int) $row['due_day'],
+            'note' => (string) $row['note'],
+            'active' => (int) $row['active'],
+            'created_at' => (string) $row['created_at'],
+            'updated_at' => (string) $row['updated_at'],
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $updates
+     * @return array<string, mixed>|null
+     */
+    public function updateRecurringBill(int $id, array $updates): ?array
+    {
+        $sel = $this->pdo->prepare('SELECT * FROM recurring_bills WHERE id = ?');
+        $sel->execute([$id]);
+        $existing = $sel->fetch();
+        if ($existing === false) {
+            return null;
+        }
+
+        $stmt = $this->pdo->prepare("
+            UPDATE recurring_bills
+            SET title = ?, amount = ?, category = ?, due_day = ?, note = ?, active = ?, updated_at = datetime('now')
+            WHERE id = ?
+        ");
+        $stmt->execute([
+            array_key_exists('title', $updates) ? trim((string) $updates['title']) : (string) $existing['title'],
+            array_key_exists('amount', $updates) ? (int) $updates['amount'] : (int) $existing['amount'],
+            array_key_exists('category', $updates) ? (string) $updates['category'] : (string) $existing['category'],
+            array_key_exists('due_day', $updates) ? max(1, min(31, (int) $updates['due_day'])) : (int) $existing['due_day'],
+            array_key_exists('note', $updates) ? trim((string) $updates['note']) : (string) $existing['note'],
+            array_key_exists('active', $updates) ? (!empty($updates['active']) ? 1 : 0) : (int) $existing['active'],
+            $id,
+        ]);
+
+        $sel->execute([$id]);
+        $row = $sel->fetch();
+        return $row === false ? null : [
+            'id' => (int) $row['id'],
+            'title' => (string) $row['title'],
+            'amount' => (int) $row['amount'],
+            'category' => (string) $row['category'],
+            'due_day' => (int) $row['due_day'],
+            'note' => (string) $row['note'],
+            'active' => (int) $row['active'],
+            'created_at' => (string) $row['created_at'],
+            'updated_at' => (string) $row['updated_at'],
+        ];
+    }
+
+    public function deleteRecurringBill(int $id): bool
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM recurring_bills WHERE id = ?');
+        $stmt->execute([$id]);
+        return $stmt->rowCount() > 0;
+    }
+
+    public function markRecurringBillStatus(int $billId, string $yearMonth, string $status, int $paidAmount, string $paidAt, ?int $txId = null, string $note = ''): bool
+    {
+        $chk = $this->pdo->prepare('SELECT id FROM recurring_bills WHERE id = ?');
+        $chk->execute([$billId]);
+        if ($chk->fetch() === false) {
+            return false;
+        }
+
+        if ($status === 'pending') {
+            $del = $this->pdo->prepare('DELETE FROM recurring_bill_logs WHERE bill_id = ? AND year_month = ?');
+            $del->execute([$billId, $yearMonth]);
+            return true;
+        }
+
+        $stmt = $this->pdo->prepare('
+            INSERT INTO recurring_bill_logs (bill_id, year_month, status, paid_amount, paid_at, transaction_id, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(bill_id, year_month) DO UPDATE SET
+                status = excluded.status,
+                paid_amount = excluded.paid_amount,
+                paid_at = excluded.paid_at,
+                transaction_id = excluded.transaction_id,
+                note = excluded.note
+        ');
+        $stmt->execute([$billId, $yearMonth, $status, $paidAmount, $paidAt, $txId, $note]);
+        return true;
+    }
+
+    /**
+     * Multi-month trend & month-over-month category comparison.
+     *
+     * @return array<string, mixed>
+     */
+    public function getMultiMonthAnalytics(string $endYearMonth, int $monthsCount = 6, string $bankAccountId = '', bool $includeManual = false): array
+    {
+        $safeMonths = min(max($monthsCount, 2), 12);
+        $endDt = DateTimeImmutable::createFromFormat('Y-m-d', $endYearMonth . '-01');
+        if ($endDt === false) {
+            $endDt = new DateTimeImmutable(date('Y-m-01'));
+        }
+
+        $series = [];
+        for ($i = $safeMonths - 1; $i >= 0; $i--) {
+            $ym = $endDt->modify("-{$i} months")->format('Y-m');
+            $sum = $this->getMonthSummary($ym, $bankAccountId, $includeManual);
+            $series[] = [
+                'month' => $ym,
+                'total_in' => (int) $sum['totals']['total_in'],
+                'total_out' => (int) $sum['totals']['total_out'],
+                'net' => (int) $sum['totals']['net'],
+                'count_out' => (int) $sum['totals']['count_out'],
+            ];
+        }
+
+        $currYm = $endDt->format('Y-m');
+        $prevYm = $endDt->modify('-1 month')->format('Y-m');
+        $currSum = $this->getMonthSummary($currYm, $bankAccountId, $includeManual);
+        $prevSum = $this->getMonthSummary($prevYm, $bankAccountId, $includeManual);
+
+        $prevCatMap = [];
+        foreach ($prevSum['categories'] as $c) {
+            $prevCatMap[(string) $c['category']] = (int) $c['total_out'];
+        }
+        $currCatMap = [];
+        foreach ($currSum['categories'] as $c) {
+            $currCatMap[(string) $c['category']] = (int) $c['total_out'];
+        }
+
+        $allCats = array_unique(array_merge(array_keys($currCatMap), array_keys($prevCatMap)));
+        $comparison = [];
+        foreach ($allCats as $cat) {
+            $cur = $currCatMap[$cat] ?? 0;
+            $prv = $prevCatMap[$cat] ?? 0;
+            $diff = $cur - $prv;
+            $diffPct = $prv > 0 ? round(($diff / $prv) * 100, 1) : ($cur > 0 ? 100.0 : 0.0);
+            $comparison[] = [
+                'category' => $cat,
+                'current_out' => $cur,
+                'prev_out' => $prv,
+                'diff' => $diff,
+                'diff_pct' => $diffPct,
+            ];
+        }
+        usort($comparison, static fn (array $a, array $b): int => $b['current_out'] <=> $a['current_out']);
+
+        return [
+            'end_month' => $currYm,
+            'prev_month' => $prevYm,
+            'months' => $series,
+            'category_comparison' => $comparison,
+        ];
+    }
+
+    // =========================================================================
+    // PHASE 3A: TPBANK SAVINGS FUND & SAVING GOALS
+    // =========================================================================
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    public function listSavingGoals(bool $withAllocations = true): array
+    {
+        $stmt = $this->pdo->query("
+            SELECT g.id, g.name, g.target_amount, g.target_date, g.note, g.status,
+                   g.created_at, g.updated_at,
+                   COALESCE(SUM(CASE WHEN a.entry_type = 'deposit' THEN a.amount WHEN a.entry_type = 'withdraw' THEN -a.amount ELSE 0 END), 0) AS current_amount,
+                   COUNT(a.id) AS entries_count
+            FROM saving_goals g
+            LEFT JOIN saving_allocations a ON a.goal_id = g.id
+            GROUP BY g.id
+            ORDER BY CASE WHEN g.status = 'active' THEN 0 ELSE 1 END ASC, g.id DESC
+        ");
+
+        $goals = [];
+        $goalIds = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $target = (int) $row['target_amount'];
+            $current = max(0, (int) ($row['current_amount'] ?? 0));
+            $pct = $target > 0 ? round(($current / $target) * 100, 1) : 0.0;
+            $goal = [
+                'id' => (int) $row['id'],
+                'name' => (string) $row['name'],
+                'target_amount' => $target,
+                'current_amount' => $current,
+                'remaining_amount' => max($target - $current, 0),
+                'percent' => min(100.0, $pct),
+                'target_date' => $row['target_date'] !== null && trim((string) $row['target_date']) !== '' ? (string) $row['target_date'] : null,
+                'note' => (string) $row['note'],
+                'status' => (string) $row['status'],
+                'entries_count' => (int) ($row['entries_count'] ?? 0),
+                'allocations' => [],
+                'created_at' => (string) $row['created_at'],
+                'updated_at' => (string) $row['updated_at'],
+            ];
+            $goals[] = $goal;
+            $goalIds[] = $goal['id'];
+        }
+
+        if ($withAllocations && count($goalIds) > 0) {
+            $ph = implode(',', array_fill(0, count($goalIds), '?'));
+            $aStmt = $this->pdo->prepare("
+                SELECT id, goal_id, entry_type, amount, entry_date, transaction_id, note, created_at
+                FROM saving_allocations
+                WHERE goal_id IN ({$ph})
+                ORDER BY entry_date DESC, id DESC
+            ");
+            $aStmt->execute($goalIds);
+            $byGoal = [];
+            foreach ($aStmt->fetchAll() as $aRow) {
+                $gid = (int) $aRow['goal_id'];
+                $byGoal[$gid][] = [
+                    'id' => (int) $aRow['id'],
+                    'goal_id' => $gid,
+                    'entry_type' => (string) $aRow['entry_type'],
+                    'amount' => (int) $aRow['amount'],
+                    'entry_date' => (string) $aRow['entry_date'],
+                    'transaction_id' => $aRow['transaction_id'] !== null ? (int) $aRow['transaction_id'] : null,
+                    'note' => (string) $aRow['note'],
+                    'created_at' => (string) $aRow['created_at'],
+                ];
+            }
+            foreach ($goals as &$g) {
+                $g['allocations'] = $byGoal[$g['id']] ?? [];
+            }
+            unset($g);
+        }
+
+        return $goals;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function getSavingGoalById(int $id): ?array
+    {
+        foreach ($this->listSavingGoals(true) as $g) {
+            if ($g['id'] === $id) {
+                return $g;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     * @return array<string, mixed>|null
+     */
+    public function createSavingGoal(array $data): ?array
+    {
+        $targetDate = isset($data['target_date']) && trim((string) $data['target_date']) !== ''
+            ? trim((string) $data['target_date'])
+            : null;
+        $stmt = $this->pdo->prepare("
+            INSERT INTO saving_goals (name, target_amount, target_date, note, status)
+            VALUES (?, ?, ?, ?, 'active')
+        ");
+        $stmt->execute([
+            trim((string) $data['name']),
+            (int) $data['target_amount'],
+            $targetDate,
+            trim((string) ($data['note'] ?? '')),
+        ]);
+        return $this->getSavingGoalById((int) $this->pdo->lastInsertId());
+    }
+
+    /**
+     * @param array<string, mixed> $updates
+     * @return array<string, mixed>|null
+     */
+    public function updateSavingGoal(int $id, array $updates): ?array
+    {
+        $existing = $this->getSavingGoalById($id);
+        if ($existing === null) {
+            return null;
+        }
+        $nextName = array_key_exists('name', $updates) ? trim((string) $updates['name']) : (string) $existing['name'];
+        $nextTarget = array_key_exists('target_amount', $updates) ? (int) $updates['target_amount'] : (int) $existing['target_amount'];
+        $nextDate = array_key_exists('target_date', $updates)
+            ? (trim((string) ($updates['target_date'] ?? '')) !== '' ? trim((string) $updates['target_date']) : null)
+            : $existing['target_date'];
+        $nextNote = array_key_exists('note', $updates) ? trim((string) $updates['note']) : (string) $existing['note'];
+        $nextStatus = array_key_exists('status', $updates) ? (string) $updates['status'] : (string) $existing['status'];
+
+        $stmt = $this->pdo->prepare("
+            UPDATE saving_goals
+            SET name = ?, target_amount = ?, target_date = ?, note = ?, status = ?, updated_at = datetime('now')
+            WHERE id = ?
+        ");
+        $stmt->execute([$nextName, $nextTarget, $nextDate, $nextNote, $nextStatus, $id]);
+        return $this->getSavingGoalById($id);
+    }
+
+    public function deleteSavingGoal(int $id): bool
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM saving_goals WHERE id = ?');
+        $stmt->execute([$id]);
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     * @return array{goal: array<string, mixed>|null, error: string|null}
+     */
+    public function addSavingAllocation(int $goalId, array $data): array
+    {
+        $goal = $this->getSavingGoalById($goalId);
+        if ($goal === null) {
+            return ['goal' => null, 'error' => 'not_found'];
+        }
+        $type = (string) ($data['entry_type'] ?? 'deposit');
+        $amount = (int) ($data['amount'] ?? 0);
+        if ($type === 'withdraw' && $amount > (int) $goal['current_amount']) {
+            return ['goal' => null, 'error' => 'exceeds_balance'];
+        }
+
+        $txId = isset($data['transaction_id']) && (int) $data['transaction_id'] > 0 ? (int) $data['transaction_id'] : null;
+        $stmt = $this->pdo->prepare('
+            INSERT INTO saving_allocations (goal_id, entry_type, amount, entry_date, transaction_id, note)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ');
+        $stmt->execute([
+            $goalId,
+            $type,
+            $amount,
+            (string) ($data['entry_date'] ?? date('Y-m-d H:i:s')),
+            $txId,
+            trim((string) ($data['note'] ?? '')),
+        ]);
+
+        $updated = $this->getSavingGoalById($goalId);
+        if ($updated !== null) {
+            $nextStatus = $updated['current_amount'] >= $updated['target_amount'] ? 'completed' : 'active';
+            if ($nextStatus !== $updated['status']) {
+                $this->pdo->prepare("UPDATE saving_goals SET status = ?, updated_at = datetime('now') WHERE id = ?")
+                    ->execute([$nextStatus, $goalId]);
+                $updated = $this->getSavingGoalById($goalId);
+            }
+        }
+
+        return ['goal' => $updated, 'error' => null];
+    }
+
+    public function deleteSavingAllocation(int $allocId): bool
+    {
+        $sel = $this->pdo->prepare('SELECT goal_id FROM saving_allocations WHERE id = ?');
+        $sel->execute([$allocId]);
+        $row = $sel->fetch();
+        if ($row === false) {
+            return false;
+        }
+        $goalId = (int) $row['goal_id'];
+
+        $del = $this->pdo->prepare('DELETE FROM saving_allocations WHERE id = ?');
+        $del->execute([$allocId]);
+        if ($del->rowCount() === 0) {
+            return false;
+        }
+
+        $goal = $this->getSavingGoalById($goalId);
+        if ($goal !== null) {
+            $nextStatus = $goal['current_amount'] >= $goal['target_amount'] ? 'completed' : 'active';
+            $this->pdo->prepare("UPDATE saving_goals SET status = ?, updated_at = datetime('now') WHERE id = ?")
+                ->execute([$nextStatus, $goalId]);
+        }
+        return true;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function getSavingsOverview(string $savingsBankAccountId = ''): array
+    {
+        $goals = $this->listSavingGoals(true);
+        $allocatedTotal = 0;
+        $targetTotal = 0;
+        foreach ($goals as $g) {
+            $allocatedTotal += (int) $g['current_amount'];
+            $targetTotal += (int) $g['target_amount'];
+        }
+
+        $bankAccount = null;
+        $bankTxs = [];
+        $bankBalance = 0;
+        if ($savingsBankAccountId !== '') {
+            $accs = $this->listBankAccounts($savingsBankAccountId);
+            if (count($accs) > 0) {
+                $bankAccount = $accs[0];
+                $bankBalance = (int) ($bankAccount['accumulated'] ?? 0);
+            }
+            $bankTxs = $this->listTransactions([
+                'bankAccountId' => $savingsBankAccountId,
+                'includeManual' => false,
+                'limit' => 30,
+            ]);
+            if ($bankBalance === 0 && count($bankTxs) > 0 && $bankTxs[0]['accumulated'] !== null) {
+                $bankBalance = (int) $bankTxs[0]['accumulated'];
+            }
+        }
+
+        $lastSync = $this->getSyncState('last_savings_sync_at');
+
+        return [
+            'savings_bank_account_id' => $savingsBankAccountId,
+            'savings_bank_configured' => $savingsBankAccountId !== '',
+            'bank_account' => $bankAccount,
+            'bank_balance' => $bankBalance,
+            'allocated_total' => $allocatedTotal,
+            'unallocated_balance' => $savingsBankAccountId !== '' ? ($bankBalance - $allocatedTotal) : 0,
+            'target_total' => $targetTotal,
+            'overall_percent' => $targetTotal > 0 ? min(100.0, round(($allocatedTotal / $targetTotal) * 100, 1)) : 0.0,
+            'last_sync_at' => $lastSync['value'] ?? null,
+            'goals' => $goals,
+            'transactions' => $bankTxs,
+        ];
+    }
+
+    // =========================================================================
+    // PHASE 3B: PAYLATER / BNPL PLANS & INSTALLMENTS
+    // =========================================================================
+
+    /**
+     * @param array<string, mixed> $data
+     * @return array<string, mixed>|null
+     */
+    public function createPaylaterPlan(array $data): ?array
+    {
+        $installments = is_array($data['installments'] ?? null) ? $data['installments'] : [];
+        if (count($installments) === 0) {
+            return null;
+        }
+
+        $allPaid = true;
+        foreach ($installments as $inst) {
+            if (($inst['status'] ?? 'pending') !== 'paid') {
+                $allPaid = false;
+                break;
+            }
+        }
+
+        $this->pdo->beginTransaction();
+        try {
+            $stmt = $this->pdo->prepare('
+                INSERT INTO paylater_plans (
+                    provider, title, total_amount, fee_amount, installments_count,
+                    purchase_date, status, raw_ai_json, note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ');
+            $stmt->execute([
+                trim((string) ($data['provider'] ?? 'Khác')) ?: 'Khác',
+                trim((string) $data['title']),
+                (int) $data['total_amount'],
+                max(0, (int) ($data['fee_amount'] ?? 0)),
+                count($installments),
+                (string) $data['purchase_date'],
+                $allPaid ? 'settled' : 'open',
+                (string) ($data['raw_ai_json'] ?? ''),
+                trim((string) ($data['note'] ?? '')),
+            ]);
+            $planId = (int) $this->pdo->lastInsertId();
+
+            $iStmt = $this->pdo->prepare('
+                INSERT INTO paylater_installments (plan_id, period_no, due_date, amount, status, paid_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+            ');
+            $period = 1;
+            foreach ($installments as $inst) {
+                $st = ($inst['status'] ?? 'pending') === 'paid' ? 'paid' : 'pending';
+                $iStmt->execute([
+                    $planId,
+                    isset($inst['period_no']) && (int) $inst['period_no'] > 0 ? (int) $inst['period_no'] : $period,
+                    (string) $inst['due_date'],
+                    (int) $inst['amount'],
+                    $st,
+                    $st === 'paid' ? date('Y-m-d H:i:s') : null,
+                ]);
+                $period++;
+            }
+
+            $this->pdo->commit();
+            return $this->getPaylaterPlanById($planId);
+        } catch (Throwable $e) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * @return array{items: array<int, array<string, mixed>>, summary: array<string, int>}
+     */
+    public function listPaylaterPlans(string $statusFilter = '', ?string $todayYmd = null): array
+    {
+        $today = $todayYmd ?? date('Y-m-d');
+        $currentYm = substr($today, 0, 7);
+        $todayTs = strtotime($today . ' 00:00:00') ?: time();
+
+        $where = ($statusFilter === 'open' || $statusFilter === 'settled') ? 'WHERE status = ?' : '';
+        $stmt = $this->pdo->prepare("
+            SELECT id, provider, title, total_amount, fee_amount, installments_count,
+                   purchase_date, status, note, created_at, updated_at
+            FROM paylater_plans
+            {$where}
+            ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END ASC, id DESC
+        ");
+        $stmt->execute($where !== '' ? [$statusFilter] : []);
+        $plans = $stmt->fetchAll();
+
+        $allInstStmt = $this->pdo->query('
+            SELECT id, plan_id, period_no, due_date, amount, status, paid_at, transaction_id
+            FROM paylater_installments
+            ORDER BY period_no ASC, due_date ASC
+        ');
+        $instByPlan = [];
+        $totalRemaining = 0;
+        $dueThisMonth = 0;
+        $overdueCount = 0;
+        $dueSoonCount = 0;
+
+        foreach ($allInstStmt->fetchAll() as $ir) {
+            $pid = (int) $ir['plan_id'];
+            $amt = (int) $ir['amount'];
+            $st = (string) $ir['status'];
+            $due = (string) $ir['due_date'];
+            $dueState = 'ok';
+            $daysUntil = null;
+
+            if ($st === 'pending') {
+                $totalRemaining += $amt;
+                if (str_starts_with($due, $currentYm)) {
+                    $dueThisMonth += $amt;
+                }
+                $dueTs = strtotime($due . ' 00:00:00');
+                if ($dueTs !== false) {
+                    $daysUntil = (int) round(($dueTs - $todayTs) / 86400);
+                    if ($daysUntil < 0) {
+                        $dueState = 'overdue';
+                        $overdueCount++;
+                    } elseif ($daysUntil <= 3) {
+                        $dueState = 'due_soon';
+                        $dueSoonCount++;
+                    }
+                }
+            }
+
+            $instByPlan[$pid][] = [
+                'id' => (int) $ir['id'],
+                'plan_id' => $pid,
+                'period_no' => (int) $ir['period_no'],
+                'due_date' => $due,
+                'amount' => $amt,
+                'status' => $st,
+                'due_state' => $dueState,
+                'days_until_due' => $daysUntil,
+                'paid_at' => $ir['paid_at'] !== null ? (string) $ir['paid_at'] : null,
+                'transaction_id' => $ir['transaction_id'] !== null ? (int) $ir['transaction_id'] : null,
+            ];
+        }
+
+        $items = [];
+        $openPlans = 0;
+        foreach ($plans as $p) {
+            $pid = (int) $p['id'];
+            $insts = $instByPlan[$pid] ?? [];
+            $paidAmt = 0;
+            $remAmt = 0;
+            $paidCount = 0;
+            foreach ($insts as $in) {
+                if ($in['status'] === 'paid') {
+                    $paidAmt += $in['amount'];
+                    $paidCount++;
+                } else {
+                    $remAmt += $in['amount'];
+                }
+            }
+            if ((string) $p['status'] === 'open') {
+                $openPlans++;
+            }
+            $items[] = [
+                'id' => $pid,
+                'provider' => (string) $p['provider'],
+                'title' => (string) $p['title'],
+                'total_amount' => (int) $p['total_amount'],
+                'fee_amount' => (int) $p['fee_amount'],
+                'installments_count' => (int) $p['installments_count'],
+                'paid_count' => $paidCount,
+                'paid_amount' => $paidAmt,
+                'remaining_amount' => $remAmt,
+                'purchase_date' => (string) $p['purchase_date'],
+                'status' => (string) $p['status'],
+                'note' => (string) $p['note'],
+                'installments' => $insts,
+                'created_at' => (string) $p['created_at'],
+                'updated_at' => (string) $p['updated_at'],
+            ];
+        }
+
+        return [
+            'items' => $items,
+            'summary' => [
+                'open_plans' => $openPlans,
+                'total_remaining' => $totalRemaining,
+                'due_this_month' => $dueThisMonth,
+                'overdue_count' => $overdueCount,
+                'due_soon_count' => $dueSoonCount,
+            ],
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function getPaylaterPlanById(int $id): ?array
+    {
+        $all = $this->listPaylaterPlans('');
+        foreach ($all['items'] as $item) {
+            if ($item['id'] === $id) {
+                return $item;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function markPaylaterInstallmentStatus(int $installmentId, string $status, ?string $paidAt = null, ?int $txId = null): ?array
+    {
+        $sel = $this->pdo->prepare('SELECT plan_id FROM paylater_installments WHERE id = ?');
+        $sel->execute([$installmentId]);
+        $row = $sel->fetch();
+        if ($row === false) {
+            return null;
+        }
+        $planId = (int) $row['plan_id'];
+        $nextStatus = $status === 'paid' ? 'paid' : 'pending';
+        $nextPaidAt = $nextStatus === 'paid' ? ($paidAt ?? date('Y-m-d H:i:s')) : null;
+
+        $upd = $this->pdo->prepare('UPDATE paylater_installments SET status = ?, paid_at = ?, transaction_id = ? WHERE id = ?');
+        $upd->execute([$nextStatus, $nextPaidAt, $nextStatus === 'paid' ? $txId : null, $installmentId]);
+
+        $cntStmt = $this->pdo->prepare("SELECT COUNT(*) AS pending_cnt FROM paylater_installments WHERE plan_id = ? AND status = 'pending'");
+        $cntStmt->execute([$planId]);
+        $pendingCnt = (int) (($cntStmt->fetch()['pending_cnt'] ?? 0));
+        $planStatus = $pendingCnt === 0 ? 'settled' : 'open';
+        $this->pdo->prepare("UPDATE paylater_plans SET status = ?, updated_at = datetime('now') WHERE id = ?")
+            ->execute([$planStatus, $planId]);
+
+        return $this->getPaylaterPlanById($planId);
+    }
+
+    public function deletePaylaterPlan(int $id): bool
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM paylater_plans WHERE id = ?');
+        $stmt->execute([$id]);
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    public function listDuePaylaterInstallmentsForReminder(string $todayYmd, int $daysAhead = 3): array
+    {
+        $ts = strtotime($todayYmd . ' 00:00:00');
+        if ($ts === false) {
+            return [];
+        }
+        $cutoff = date('Y-m-d', $ts + max(0, $daysAhead) * 86400);
+        $stmt = $this->pdo->prepare("
+            SELECT i.id, i.plan_id, i.period_no, i.due_date, i.amount, p.provider, p.title
+            FROM paylater_installments i
+            INNER JOIN paylater_plans p ON p.id = i.plan_id
+            WHERE i.status = 'pending' AND i.due_date <= ?
+            ORDER BY i.due_date ASC, i.id ASC
+        ");
+        $stmt->execute([$cutoff]);
+        $out = [];
+        foreach ($stmt->fetchAll() as $r) {
+            $dueTs = strtotime((string) $r['due_date'] . ' 00:00:00') ?: $ts;
+            $out[] = [
+                'id' => (int) $r['id'],
+                'plan_id' => (int) $r['plan_id'],
+                'provider' => (string) $r['provider'],
+                'title' => (string) $r['title'],
+                'period_no' => (int) $r['period_no'],
+                'due_date' => (string) $r['due_date'],
+                'amount' => (int) $r['amount'],
+                'days_until_due' => (int) round(($dueTs - $ts) / 86400),
+            ];
+        }
+        return $out;
+    }
+
+    // =========================================================================
+    // PHASE 3C: CUSTOM CATEGORIES
+    // =========================================================================
+
+    /**
+     * @return array<int, string>
+     */
+    public function listAllCategories(): array
+    {
+        $cats = self::ALLOWED_CATEGORIES;
+        $stmt = $this->pdo->query('SELECT name FROM custom_categories WHERE active = 1 ORDER BY name ASC');
+        foreach ($stmt->fetchAll() as $r) {
+            $name = trim((string) ($r['name'] ?? ''));
+            if ($name !== '' && !in_array($name, $cats, true)) {
+                $cats[] = $name;
+            }
+        }
+        return $cats;
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    public function listCustomCategories(): array
+    {
+        $stmt = $this->pdo->query('SELECT id, name, active, created_at FROM custom_categories ORDER BY name ASC');
+        $rows = [];
+        foreach ($stmt->fetchAll() as $r) {
+            $rows[] = [
+                'id' => (int) $r['id'],
+                'name' => (string) $r['name'],
+                'active' => (int) $r['active'],
+                'created_at' => (string) $r['created_at'],
+            ];
+        }
+        return $rows;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function addCustomCategory(string $name): ?array
+    {
+        $clean = trim($name);
+        if ($clean === '') {
+            return null;
+        }
+        $stmt = $this->pdo->prepare('INSERT OR IGNORE INTO custom_categories (name, active) VALUES (?, 1)');
+        $stmt->execute([$clean]);
+        $sel = $this->pdo->prepare('SELECT id, name, active, created_at FROM custom_categories WHERE name = ?');
+        $sel->execute([$clean]);
+        $row = $sel->fetch();
+        return $row === false ? null : [
+            'id' => (int) $row['id'],
+            'name' => (string) $row['name'],
+            'active' => (int) $row['active'],
+            'created_at' => (string) $row['created_at'],
+        ];
+    }
+
+    public function deleteCustomCategory(int $id): bool
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM custom_categories WHERE id = ?');
+        $stmt->execute([$id]);
+        return $stmt->rowCount() > 0;
+    }
+
     /**
      * @param array<string, mixed> $row
      * @return array<string, mixed>
@@ -1498,6 +2560,7 @@ final class FinanceDb
         $row['amount'] = (int) $row['amount'];
         $row['accumulated'] = $row['accumulated'] === null ? null : (int) $row['accumulated'];
         $row['exclude_from_stats'] = isset($row['exclude_from_stats']) ? (int) $row['exclude_from_stats'] : 0;
+        $row['tags'] = isset($row['tags']) ? (string) $row['tags'] : '';
         return $row;
     }
 
