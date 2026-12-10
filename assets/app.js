@@ -880,9 +880,8 @@ function openEditDialog(tx) {
 
     const sign = tx.transfer_type === 'in' ? '+' : '-';
     els.sepayReadonlyAmount.textContent = `${sign}${formatVnd(tx.amount)}`;
-    els.sepayReadonlyAmount.className = `font-metric sepay-readonly-amount ${
-      tx.transfer_type === 'in' ? 'text-in' : 'text-out'
-    }`;
+    els.sepayReadonlyAmount.className = `font-metric sepay-readonly-amount ${tx.transfer_type === 'in' ? 'text-in' : 'text-out'
+      }`;
 
     const bankMeta = [
       tx.bank_brand_name || 'Ngân hàng',
@@ -1240,7 +1239,7 @@ function initOneSignalIfConfigured() {
   if (!appId) {
     // Only register our lightweight fallback SW when OneSignal isn't managing OneSignalSDKWorker.js
     if ('serviceWorker' in navigator && (window.location.protocol === 'https:' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
-      navigator.serviceWorker.register('sw.js').catch(() => {});
+      navigator.serviceWorker.register('sw.js').catch(() => { });
     }
     return;
   }
@@ -1285,7 +1284,7 @@ async function handleNotifyButtonClick() {
     if (osState.error) {
       showToast(`Lỗi OneSignal: ${osState.error}`, 'error');
     } else if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
-      showToast('OneSignal chỉ chạy trên đúng Site URL (https://fin.kntech.co) trừ khi bật Local Testing trong OneSignal.', 'error');
+      showToast('OneSignal chỉ chạy trên đúng Site URL (https://knf.kntech.co) trừ khi bật Local Testing trong OneSignal.', 'error');
     } else {
       showToast('Chưa tải xong OneSignal SDK. Hãy tắt AdBlock (nếu có), kiểm tra OneSignalSDKWorker.js ở root rồi tải lại trang.', 'error');
     }
