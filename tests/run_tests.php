@@ -1326,15 +1326,47 @@ runTest('Phase 4: Net Worth overview, snapshots and UTF-8 BOM CSV export', funct
         'active' => 1,
     ]]);
 
-    // Manual MBBank 5M + Cash 1M = 6M; TPBank 10M => Assets 16M
+    // Manual MBBank 5M (anchored at 2026-12-10 10:00:00) + Cash 1M = 6M; TPBank 10M => Assets 16M
     $bal = handleApiRequest('POST', '/networth/balances', [], [
         'mb_balance' => 5000000,
+        'mb_anchor_at' => '2026-12-10 10:00:00',
         'cash_balance' => 1000000,
     ], $config, $db, $sepayClient);
     assertSameValue(200, $bal['status'], 'Balances saved');
     assertSameValue(16000000, $bal['data']['net_worth'], 'Net worth = 16M');
 
-    // Add 2M PayLater => Net worth drops to 14M
+    // Insert 2 MBBank SePay txs after anchor (+1M in, -400k out => +600k live delta => MBBank 5.6M, Net worth 16.6M)
+    $db->insertSepayTransactions([
+        [
+            'sepay_id' => 'mb-live-1',
+            'bank_account_id' => '',
+            'bank_brand_name' => 'MBBank',
+            'account_last4' => '1108',
+            'transfer_type' => 'in',
+            'amount' => 1000000,
+            'transaction_date' => '2026-12-11 09:00:00',
+            'tx_day' => '2026-12-11',
+            'transaction_content' => 'NHAN TIEN',
+        ],
+        [
+            'sepay_id' => 'mb-live-2',
+            'bank_account_id' => '',
+            'bank_brand_name' => 'MBBank',
+            'account_last4' => '1108',
+            'transfer_type' => 'out',
+            'amount' => 400000,
+            'transaction_date' => '2026-12-12 09:00:00',
+            'tx_day' => '2026-12-12',
+            'transaction_content' => 'CHI TIEU',
+        ],
+    ]);
+
+    $nwLive = handleApiRequest('GET', '/networth', [], [], $config, $db, $sepayClient);
+    assertSameValue(5600000, $nwLive['data']['mb_balance'], 'Live MBBank balance = 5M + 1M - 400k');
+    assertSameValue(600000, $nwLive['data']['mb_delta_since_anchor'], 'Delta since anchor = +600k');
+    assertSameValue(2, $nwLive['data']['mb_tx_count_since_anchor'], '2 SePay txs since anchor');
+
+    // Add 2M PayLater => Net worth = 16.6M - 2M = 14.6M
     $db->createPaylaterPlan([
         'provider' => 'SPayLater',
         'title' => 'Đơn test',
@@ -1345,7 +1377,7 @@ runTest('Phase 4: Net Worth overview, snapshots and UTF-8 BOM CSV export', funct
 
     $snap = handleApiRequest('POST', '/networth/snapshot', [], ['snapshot_month' => '2026-12'], $config, $db, $sepayClient);
     assertSameValue(201, $snap['status'], 'Snapshot saved');
-    assertSameValue(14000000, $snap['data']['net_worth'], 'Net worth after 2M paylater = 14M');
+    assertSameValue(14600000, $snap['data']['net_worth'], 'Net worth after live MB + 2M paylater = 14.6M');
     assertSameValue(1, count($snap['data']['snapshots']), '1 monthly snapshot recorded');
 
     // CSV export UTF-8 BOM check

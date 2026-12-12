@@ -16,6 +16,8 @@ const els = {
 
   manualBalanceForm: document.getElementById('manualBalanceForm'),
   mbBalanceInput: document.getElementById('mbBalanceInput'),
+  mbAnchorAtInput: document.getElementById('mbAnchorAtInput'),
+  mbLiveFormulaBox: document.getElementById('mbLiveFormulaBox'),
   cashBalanceInput: document.getElementById('cashBalanceInput'),
   saveBalancesBtn: document.getElementById('saveBalancesBtn'),
   nwBreakdownList: document.getElementById('nwBreakdownList'),
@@ -92,11 +94,31 @@ function render() {
     ? `MB cập nhật: ${String(d.manual_updated_at).slice(0, 16)}`
     : 'MBBank: chưa nhập tay';
 
-  els.mbBalanceInput.value = d.mb_balance ? String(d.mb_balance) : '';
+  els.mbBalanceInput.value = d.mb_anchor_balance ? String(d.mb_anchor_balance) : '';
+  if (els.mbAnchorAtInput) {
+    if (d.mb_anchor_at) {
+      els.mbAnchorAtInput.value = String(d.mb_anchor_at).replace(' ', 'T').slice(0, 16);
+    } else {
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      els.mbAnchorAtInput.value = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    }
+  }
+  if (els.mbLiveFormulaBox) {
+    if (d.mb_anchor_at) {
+      const deltaStr = formatSigned(d.mb_delta_since_anchor || 0);
+      els.mbLiveFormulaBox.textContent =
+        `MBBank Realtime: Mốc ${formatVnd(d.mb_anchor_balance)} (${String(d.mb_anchor_at).slice(0, 16)}) ` +
+        `+ Biến động ${deltaStr} (${d.mb_tx_count_since_anchor || 0} GD SePay) = ${formatVnd(d.mb_balance)}`;
+      els.mbLiveFormulaBox.classList.remove('hidden');
+    } else {
+      els.mbLiveFormulaBox.classList.add('hidden');
+    }
+  }
   els.cashBalanceInput.value = d.cash_balance ? String(d.cash_balance) : '';
 
   const rows = [
-    { label: 'MBBank (nhập tay)', val: d.mb_balance, sign: '+', cls: 'text-in' },
+    { label: `MBBank Realtime (${d.mb_tx_count_since_anchor || 0} GD sau mốc)`, val: d.mb_balance, sign: '+', cls: 'text-in' },
     { label: 'Tiền mặt / Ví khác (nhập tay)', val: d.cash_balance, sign: '+', cls: 'text-in' },
     { label: 'Quỹ tiết kiệm TPBank (SePay)', val: d.tpbank_balance, sign: '+', cls: 'text-in' },
     { label: 'Người khác nợ tôi (Phải thu)', val: d.receivable_total, sign: '+', cls: 'text-in' },
@@ -237,6 +259,7 @@ function bindEvents() {
         method: 'POST',
         body: {
           mb_balance: els.mbBalanceInput.value.replace(/[^\d]/g, '') || '0',
+          mb_anchor_at: els.mbAnchorAtInput ? els.mbAnchorAtInput.value : '',
           cash_balance: els.cashBalanceInput.value.replace(/[^\d]/g, '') || '0',
         },
       });

@@ -2477,23 +2477,74 @@ final class FinanceDb
     // PHASE 4: NET WORTH, WEEKLY SUMMARY & CSV EXPORT HELPERS
     // =========================================================================
 
-    public function saveManualBalances(int $mbBalance, int $cashBalance): void
+    public function saveManualBalances(int $mbBalance, int $cashBalance, ?string $anchorAt = null): void
     {
+        $ts = ($anchorAt !== null && trim($anchorAt) !== '') ? trim($anchorAt) : date('Y-m-d H:i:s');
         $this->setSyncState('manual_mb_balance', (string) max(0, $mbBalance));
+        $this->setSyncState('manual_mb_anchor_at', $ts);
         $this->setSyncState('manual_cash_balance', (string) max(0, $cashBalance));
         $this->setSyncState('manual_balances_updated_at', date('Y-m-d H:i:s'));
     }
 
     /**
-     * @return array<string, mixed>
+     * Compute real-time MBBank balance from user's manual anchor balance + SePay transactions after anchor timestamp.
+     *
+     * @return array{anchor_balance: int, anchor_at: string|null, delta: int, tx_count: int, live_balance: int}
      */
-    public function getNetWorthOverview(string $savingsBankAccountId = ''): array
+    public function computeLiveMbBalance(string $mbBankAccountId = ''): array
     {
         $mbRow = $this->getSyncState('manual_mb_balance');
+        $anchorRow = $this->getSyncState('manual_mb_anchor_at');
+        $anchorBalance = $mbRow !== null ? max(0, (int) $mbRow['value']) : 0;
+        $anchorAt = $anchorRow !== null && trim($anchorRow['value']) !== '' ? trim($anchorRow['value']) : null;
+
+        if ($anchorAt === null) {
+            return [
+                'anchor_balance' => $anchorBalance,
+                'anchor_at' => null,
+                'delta' => 0,
+                'tx_count' => 0,
+                'live_balance' => $anchorBalance,
+            ];
+        }
+
+        $sql = "
+            SELECT
+                COALESCE(SUM(CASE WHEN transfer_type = 'in' THEN amount ELSE -amount END), 0) AS delta,
+                COUNT(*) AS cnt
+            FROM transactions
+            WHERE source = 'sepay' AND transaction_date > ?
+        ";
+        $params = [$anchorAt];
+        if ($mbBankAccountId !== '') {
+            $sql .= ' AND bank_account_id = ?';
+            $params[] = $mbBankAccountId;
+        }
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute($params);
+        $row = $stmt->fetch() ?: [];
+        $delta = (int) ($row['delta'] ?? 0);
+        $cnt = (int) ($row['cnt'] ?? 0);
+
+        return [
+            'anchor_balance' => $anchorBalance,
+            'anchor_at' => $anchorAt,
+            'delta' => $delta,
+            'tx_count' => $cnt,
+            'live_balance' => max(0, $anchorBalance + $delta),
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function getNetWorthOverview(string $savingsBankAccountId = '', string $mbBankAccountId = ''): array
+    {
+        $mbLive = $this->computeLiveMbBalance($mbBankAccountId);
         $cashRow = $this->getSyncState('manual_cash_balance');
         $updRow = $this->getSyncState('manual_balances_updated_at');
 
-        $mbBalance = $mbRow !== null ? max(0, (int) $mbRow['value']) : 0;
+        $mbBalance = $mbLive['live_balance'];
         $cashBalance = $cashRow !== null ? max(0, (int) $cashRow['value']) : 0;
 
         $savings = $this->getSavingsOverview($savingsBankAccountId);
@@ -2536,6 +2587,10 @@ final class FinanceDb
 
         return [
             'mb_balance' => $mbBalance,
+            'mb_anchor_balance' => $mbLive['anchor_balance'],
+            'mb_anchor_at' => $mbLive['anchor_at'],
+            'mb_delta_since_anchor' => $mbLive['delta'],
+            'mb_tx_count_since_anchor' => $mbLive['tx_count'],
             'cash_balance' => $cashBalance,
             'manual_updated_at' => $updRow['value'] ?? null,
             'tpbank_balance' => $tpbankBalance,
@@ -2552,9 +2607,9 @@ final class FinanceDb
     /**
      * @return array<string, mixed>
      */
-    public function saveNetWorthSnapshot(string $yearMonth, string $savingsBankAccountId = '', string $note = ''): array
+    public function saveNetWorthSnapshot(string $yearMonth, string $savingsBankAccountId = '', string $note = '', string $mbBankAccountId = ''): array
     {
-        $ov = $this->getNetWorthOverview($savingsBankAccountId);
+        $ov = $this->getNetWorthOverview($savingsBankAccountId, $mbBankAccountId);
         $stmt = $this->pdo->prepare("
             INSERT INTO networth_snapshots (
                 snapshot_month, mb_balance, cash_balance, tpbank_balance,

@@ -2634,18 +2634,108 @@ textarea:focus-visible,
 
 
 /* =========================================================================
-   MOBILE BOTTOM TAB BAR (iOS PWA native-like navigation)
+   MBBANK-STYLE BOTTOM NAVIGATION (Desktop Floating Dock + Mobile Full Bar)
+   & Clean Single-Row Top Bar
    ========================================================================= */
-.mobile-tab-bar {
+.top-bar .header-actions > a.btn-link-reset {
+  display: none;
+}
+
+.app-shell {
+  padding-bottom: calc(6.25rem + env(safe-area-inset-bottom));
+}
+
+.mb-bottom-nav {
+  position: fixed;
+  z-index: 50;
+  left: 50%;
+  bottom: 0.85rem;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem;
+  padding: 0.4rem 0.65rem;
+  border-radius: var(--radius-full);
+  background: var(--glass-bg-strong);
+  border: 1px solid var(--border-strong);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  box-shadow: 0 14px 36px -10px rgba(15, 23, 42, 0.22), 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+.mb-nav-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.18rem;
+  min-width: 4.5rem;
+  padding: 0.4rem 0.6rem;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--text-secondary);
+  text-decoration: none;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    color var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
+}
+
+.mb-nav-item:hover {
+  color: var(--text-primary);
+  background: rgba(15, 23, 42, 0.05);
+}
+
+[data-theme="dark"] .mb-nav-item:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.mb-nav-icon {
+  display: grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: var(--radius-full);
+}
+
+.mb-nav-item.active {
+  color: var(--candy-600);
+  background: var(--status-out-bg);
+}
+
+[data-theme="dark"] .mb-nav-item.active {
+  color: var(--candy-300);
+}
+
+.mb-nav-item.is-featured .mb-nav-icon {
+  width: 2.35rem;
+  height: 2.35rem;
+  margin-top: -0.65rem;
+  background: linear-gradient(135deg, var(--candy-500) 0%, var(--candy-600) 60%, var(--candy-700) 100%);
+  color: #ffffff;
+  box-shadow: var(--shadow-candy);
+  border: 2px solid var(--bg-subtle);
+}
+
+.mb-nav-item.is-featured.active {
+  background: transparent;
+}
+
+.mobile-only-tab {
   display: none;
 }
 
 .mobile-more-sheet {
   position: fixed;
   right: 0.75rem;
-  bottom: calc(4.75rem + env(safe-area-inset-bottom));
+  bottom: calc(5rem + env(safe-area-inset-bottom));
   z-index: 55;
-  min-width: 15.5rem;
+  min-width: 16rem;
   padding: 0.5rem;
   border-radius: var(--radius-2xl);
   background: var(--glass-bg-strong);
@@ -2679,45 +2769,69 @@ textarea:focus-visible,
 }
 
 @media (max-width: 959px) {
-  .app-shell {
-    padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
+  .desktop-only-tab {
+    display: none;
   }
 
-  .mobile-tab-bar {
-    position: fixed;
+  .mobile-only-tab {
+    display: flex;
+  }
+
+  .mb-bottom-nav {
     left: 0;
     right: 0;
     bottom: 0;
-    z-index: 50;
+    transform: none;
+    border-radius: 1.25rem 1.25rem 0 0;
+    border-left: 0;
+    border-right: 0;
+    border-bottom: 0;
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
     padding: 0.35rem 0.35rem calc(0.45rem + env(safe-area-inset-bottom));
-    background: var(--glass-bg-strong);
-    border-top: 1px solid var(--border-subtle);
-    backdrop-filter: blur(18px) saturate(140%);
-    -webkit-backdrop-filter: blur(18px) saturate(140%);
-    box-shadow: 0 -6px 24px -10px rgba(15, 23, 42, 0.16);
+    gap: 0;
   }
 
-  .mobile-tab-item {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 0.2rem;
-    padding: 0.35rem 0.2rem;
-    border: 0;
+  .mb-nav-item {
+    min-width: 0;
+    padding: 0.3rem 0.2rem;
     border-radius: var(--radius-xl);
-    background: transparent;
-    color: var(--text-secondary);
-    text-decoration: none;
-    font-size: 0.6875rem;
-    font-weight: 600;
-    cursor: pointer;
   }
 
-  .mobile-tab-item.active {
-    color: var(--candy-600);
-    background: var(--status-out-bg);
+  .mb-nav-item.is-featured .mb-nav-icon {
+    width: 2.65rem;
+    height: 2.65rem;
+    margin-top: -1rem;
   }
+}
+
+/* Inline Quick-Classify Bar on Unannotated Transaction Cards */
+.quick-classify-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.6rem 0.7rem;
+  border-radius: var(--radius-lg);
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px dashed var(--status-warn-border);
+}
+
+.quick-classify-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.quick-classify-row {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.quick-classify-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 2.15rem !important;
+  padding: 0.3rem 0.65rem !important;
+  font-size: 0.8125rem !important;
 }

@@ -615,6 +615,73 @@ function renderTransactions() {
       card.appendChild(createEl('p', 'tx-note', tx.note));
     }
 
+    // Inline Quick-Classify bar for unannotated transactions (2-tap classification without opening modal)
+    if (isUnannotated) {
+      const quickBox = createEl('div', 'quick-classify-box');
+      const quickCats = tx.transfer_type === 'in'
+        ? ['Thu nhập', 'Chuyển khoản', 'Khác']
+        : ['Ăn uống', 'Di chuyển', 'Mua sắm', 'Hóa đơn', 'Giải trí', 'Chuyển khoản'];
+      let chosenCat = quickCats[0];
+
+      const chipRow = createEl('div', 'quick-classify-chips');
+      const chipBtns = [];
+      for (const cat of quickCats) {
+        const cBtn = createEl('button', `mini-chip${cat === chosenCat ? ' active' : ''}`, cat);
+        cBtn.type = 'button';
+        cBtn.addEventListener('click', () => {
+          chosenCat = cat;
+          for (const b of chipBtns) b.classList.toggle('active', b === cBtn);
+          quickInput.focus();
+        });
+        chipBtns.push(cBtn);
+        chipRow.appendChild(cBtn);
+      }
+
+      const inputRow = createEl('div', 'quick-classify-row');
+      const quickInput = document.createElement('input');
+      quickInput.type = 'text';
+      quickInput.className = 'input-glass quick-classify-input';
+      quickInput.placeholder = 'Gõ nhanh lý do chi tiêu (Enter để lưu)...';
+      quickInput.maxLength = 240;
+
+      const quickSaveBtn = createEl('button', 'btn-candy btn-sm', 'Lưu');
+      quickSaveBtn.type = 'button';
+
+      const submitQuick = async () => {
+        const val = quickInput.value.trim();
+        if (!val) {
+          quickInput.focus();
+          return;
+        }
+        quickSaveBtn.disabled = true;
+        quickSaveBtn.textContent = '...';
+        try {
+          await apiRequest(`/transactions/${tx.id}`, {
+            method: 'PATCH',
+            body: { reason: val, category: chosenCat },
+          });
+          showToast(`Đã gắn nhanh: ${val} [${chosenCat}]`);
+          await loadMonthAndTransactions({ silent: true });
+        } catch (err) {
+          showToast(err.message, 'error');
+          quickSaveBtn.disabled = false;
+          quickSaveBtn.textContent = 'Lưu';
+        }
+      };
+
+      quickSaveBtn.addEventListener('click', submitQuick);
+      quickInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          submitQuick();
+        }
+      });
+
+      inputRow.append(quickInput, quickSaveBtn);
+      quickBox.append(chipRow, inputRow);
+      card.appendChild(quickBox);
+    }
+
     const footer = createEl('div', 'tx-footer');
     const tags = createEl('div', 'tx-tags');
 

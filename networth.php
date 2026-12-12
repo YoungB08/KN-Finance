@@ -108,17 +108,24 @@ header('Referrer-Policy: same-origin');
           <form id="manualBalanceForm" class="form-stack" novalidate>
             <div class="form-row-2">
               <div class="field">
-                <label for="mbBalanceInput" class="field-label">Số dư MBBank hiện tại (VNĐ)</label>
+                <label for="mbBalanceInput" class="field-label">Mốc số dư MBBank (VNĐ)</label>
                 <input type="text" inputmode="numeric" id="mbBalanceInput" class="input-glass font-metric" placeholder="VD: 12500000" />
               </div>
+              <div class="field">
+                <label for="mbAnchorAtInput" class="field-label">Tại thời điểm mốc (tự cộng/trừ GD sau mốc)</label>
+                <input type="datetime-local" id="mbAnchorAtInput" class="input-glass font-metric" />
+              </div>
+            </div>
+            <div class="form-row-2">
               <div class="field">
                 <label for="cashBalanceInput" class="field-label">Tiền mặt / Ví khác (VNĐ)</label>
                 <input type="text" inputmode="numeric" id="cashBalanceInput" class="input-glass font-metric" placeholder="VD: 1500000" />
               </div>
+              <div class="field" style="justify-content: flex-end;">
+                <button type="submit" id="saveBalancesBtn" class="btn-candy">Lưu mốc &amp; Tính realtime</button>
+              </div>
             </div>
-            <div class="notify-actions-row">
-              <button type="submit" id="saveBalancesBtn" class="btn-candy btn-sm">Cập nhật số dư</button>
-            </div>
+            <div id="mbLiveFormulaBox" class="sync-result-box hidden font-metric"></div>
           </form>
 
           <div class="debt-history-block">

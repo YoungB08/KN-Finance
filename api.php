@@ -1464,10 +1464,10 @@ function handleApiRequest(
         // GET /networth — Net worth overview & monthly snapshots
         if ($method === 'GET' && $route === '/networth') {
             $savingsBankId = trim((string) ($config['savings_bank_account_id'] ?? ''));
-            return ['status' => 200, 'data' => $db->getNetWorthOverview($savingsBankId)];
+            return ['status' => 200, 'data' => $db->getNetWorthOverview($savingsBankId, $lockedBankId)];
         }
 
-        // POST /networth/balances — Save manual MBBank & Cash balances (since MBBank SePay returns accumulated=0)
+        // POST /networth/balances — Save MBBank anchor balance (+ timestamp for live auto-delta) & Cash balance
         if ($method === 'POST' && $route === '/networth/balances') {
             $mbRaw = $body['mb_balance'] ?? 0;
             $cashRaw = $body['cash_balance'] ?? 0;
@@ -1476,9 +1476,14 @@ function handleApiRequest(
             $mbVal = $mbClean !== null && $mbClean !== '' ? (int) $mbClean : 0;
             $cashVal = $cashClean !== null && $cashClean !== '' ? (int) $cashClean : 0;
 
-            $db->saveManualBalances($mbVal, $cashVal);
+            $anchorAt = $normalizeDateTime($body['mb_anchor_at'] ?? '');
+            if ($anchorAt === null) {
+                return ['status' => 400, 'data' => ['error' => 'Thời điểm mốc số dư MBBank không hợp lệ (YYYY-MM-DD HH:mm:ss).']];
+            }
+
+            $db->saveManualBalances($mbVal, $cashVal, $anchorAt);
             $savingsBankId = trim((string) ($config['savings_bank_account_id'] ?? ''));
-            return ['status' => 200, 'data' => $db->getNetWorthOverview($savingsBankId)];
+            return ['status' => 200, 'data' => $db->getNetWorthOverview($savingsBankId, $lockedBankId)];
         }
 
         // POST /networth/snapshot — Record a monthly net worth snapshot
@@ -1489,7 +1494,7 @@ function handleApiRequest(
             }
             $note = mb_substr(trim((string) ($body['note'] ?? '')), 0, 240, 'UTF-8');
             $savingsBankId = trim((string) ($config['savings_bank_account_id'] ?? ''));
-            return ['status' => 201, 'data' => $db->saveNetWorthSnapshot($month, $savingsBankId, $note)];
+            return ['status' => 201, 'data' => $db->saveNetWorthSnapshot($month, $savingsBankId, $note, $lockedBankId)];
         }
 
         // GET /debts
@@ -1875,7 +1880,7 @@ function handleApiRequest(
                 'savings' => $db->getSavingsOverview($savingsBankId),
                 'paylater' => $db->listPaylaterPlans('open', date('Y-m-d', $nowTs)),
                 'budgets' => $db->listBudgetsWithProgress($month, $bankAccountId, $lockedBankId !== ''),
-                'networth' => $db->getNetWorthOverview($savingsBankId),
+                'networth' => $db->getNetWorthOverview($savingsBankId, $lockedBankId),
             ];
 
             $context = AiClient::buildFinancialContext(
@@ -1978,7 +1983,7 @@ function handleApiRequest(
                 'savings' => $db->getSavingsOverview($savingsBankId),
                 'paylater' => $db->listPaylaterPlans('open', date('Y-m-d', $nowTs)),
                 'budgets' => $db->listBudgetsWithProgress($month, $bankAccountId, $lockedBankId !== ''),
-                'networth' => $db->getNetWorthOverview($savingsBankId),
+                'networth' => $db->getNetWorthOverview($savingsBankId, $lockedBankId),
             ];
 
             $context = AiClient::buildFinancialContext(
