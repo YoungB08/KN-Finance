@@ -304,7 +304,7 @@ function renderTrendChart() {
     valOut.setAttribute('x', String(cx + 3 + barW / 2));
     valOut.setAttribute('y', String(Math.max(12, padTop + chartH - hOut - 5)));
     valOut.setAttribute('text-anchor', 'middle');
-    valOut.setAttribute('fill', '#fda4af');
+    valOut.setAttribute('fill', '#be123c');
     valOut.setAttribute('font-size', '10');
     valOut.textContent = m.total_out > 0 ? formatCompact(m.total_out) : '';
     svg.appendChild(valOut);
@@ -313,7 +313,7 @@ function renderTrendChart() {
     lbl.setAttribute('x', String(cx));
     lbl.setAttribute('y', String(height - 10));
     lbl.setAttribute('text-anchor', 'middle');
-    lbl.setAttribute('fill', '#a1a1aa');
+    lbl.setAttribute('fill', '#52525b');
     lbl.setAttribute('font-size', '11');
     lbl.textContent = `${m.month.slice(5)}/${m.month.slice(2, 4)}`;
     svg.appendChild(lbl);

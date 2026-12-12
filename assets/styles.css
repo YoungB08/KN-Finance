@@ -2269,3 +2269,290 @@ textarea:focus-visible,
   color: var(--text-secondary);
   white-space: nowrap;
 }
+
+
+/* =========================================================================
+   LIGHT THEME — Candy Red Glassmorphism (WCAG AA compliant on light canvas)
+   (Dark theme rules above are preserved intact for easy switching)
+   ========================================================================= */
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Light Canvas & Surfaces */
+  --bg-canvas: #f7f7f9;
+  --bg-subtle: #ffffff;
+  --bg-elevated: #f1f2f6;
+
+  /* Frosted Light Glass Surfaces */
+  --glass-bg: rgba(255, 255, 255, 0.80);
+  --glass-bg-hover: rgba(255, 255, 255, 0.95);
+  --glass-bg-strong: rgba(255, 255, 255, 0.96);
+
+  /* Candy Red Brand Accents */
+  --candy-glow: rgba(225, 29, 72, 0.18);
+
+  /* Text Hierarchy (high contrast on light glass) */
+  --text-primary: #18181b;
+  --text-secondary: #52525b;
+  --text-muted: #71717a;
+  --text-on-candy: #ffffff;
+
+  /* Borders & Highlights */
+  --border-subtle: rgba(24, 24, 27, 0.09);
+  --border-strong: rgba(24, 24, 27, 0.18);
+  --border-candy: rgba(225, 29, 72, 0.28);
+  --border-candy-strong: rgba(225, 29, 72, 0.50);
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.90);
+
+  /* Semantic Status Colors (darkened for AA contrast on white) */
+  --status-in-text: #15803d;
+  --status-in-bg: rgba(22, 163, 74, 0.10);
+  --status-in-border: rgba(22, 163, 74, 0.28);
+
+  --status-out-text: #be123c;
+  --status-out-bg: rgba(225, 29, 72, 0.09);
+  --status-out-border: rgba(225, 29, 72, 0.28);
+
+  --status-warn-text: #b45309;
+  --status-warn-bg: rgba(217, 119, 6, 0.11);
+  --status-warn-border: rgba(217, 119, 6, 0.30);
+
+  /* Light Shadows */
+  --shadow-glass: 0 10px 30px -10px rgba(24, 24, 27, 0.10), 0 2px 6px -2px rgba(24, 24, 27, 0.05), var(--glass-highlight);
+  --shadow-glass-lg: 0 24px 48px -12px rgba(24, 24, 27, 0.18), var(--glass-highlight);
+  --shadow-candy: 0 8px 22px -6px rgba(225, 29, 72, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+[data-theme="light"] .app-backdrop {
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(56% 42% at 10% 0%, rgba(244, 63, 94, 0.12), transparent 68%),
+    radial-gradient(48% 36% at 90% 4%, rgba(251, 113, 133, 0.10), transparent 70%),
+    radial-gradient(45% 40% at 50% 100%, rgba(225, 29, 72, 0.06), transparent 70%);
+}
+
+[data-theme="light"] .glass-panel {
+  background: rgba(255, 255, 255, 0.90);
+}
+
+[data-theme="light"] .glass-panel-candy {
+  background: linear-gradient(145deg, rgba(255, 228, 234, 0.92) 0%, rgba(255, 255, 255, 0.94) 70%);
+}
+
+@supports (backdrop-filter: blur(1px)) {
+  [data-theme="light"] .glass-panel {
+    background: var(--glass-bg);
+  }
+
+  [data-theme="light"] .glass-panel-candy {
+    background: linear-gradient(145deg, rgba(255, 228, 234, 0.82) 0%, rgba(255, 255, 255, 0.86) 70%);
+  }
+}
+
+[data-theme="light"] .month-switcher,
+[data-theme="light"] .segmented-control {
+  background: rgba(24, 24, 27, 0.04);
+}
+
+[data-theme="light"] .btn-glass {
+  background: rgba(255, 255, 255, 0.85);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+[data-theme="light"] .btn-glass:hover:not(:disabled) {
+  background: #ffffff;
+  border-color: var(--border-strong);
+}
+
+[data-theme="light"] .btn-ghost:hover:not(:disabled),
+[data-theme="light"] .btn-icon:hover:not(:disabled) {
+  background: rgba(24, 24, 27, 0.06);
+  color: var(--text-primary);
+}
+
+[data-theme="light"] .select-glass,
+[data-theme="light"] .input-glass,
+[data-theme="light"] .search-box {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+[data-theme="light"] .select-glass option {
+  background: #ffffff;
+  color: #18181b;
+}
+
+[data-theme="light"] .chip,
+[data-theme="light"] .mini-chip {
+  background: rgba(24, 24, 27, 0.04);
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+[data-theme="light"] .chip:hover,
+[data-theme="light"] .mini-chip:hover {
+  background: rgba(24, 24, 27, 0.08);
+  color: var(--text-primary);
+}
+
+[data-theme="light"] .chip.active {
+  background: rgba(225, 29, 72, 0.11);
+  border-color: var(--border-candy-strong);
+  color: var(--candy-700);
+}
+
+[data-theme="light"] .seg-btn {
+  color: var(--text-secondary);
+}
+
+[data-theme="light"] .seg-btn.active {
+  background: #ffffff;
+  color: var(--candy-700);
+  box-shadow: 0 2px 8px rgba(24, 24, 27, 0.08);
+}
+
+[data-theme="light"] .badge-neutral {
+  background: rgba(24, 24, 27, 0.06);
+  border-color: rgba(24, 24, 27, 0.10);
+  color: var(--text-secondary);
+}
+
+[data-theme="light"] .badge-candy {
+  background: rgba(225, 29, 72, 0.10);
+  border-color: var(--border-candy);
+  color: var(--candy-700);
+}
+
+[data-theme="light"] .day-cell {
+  background: rgba(255, 255, 255, 0.72);
+  border-color: var(--border-subtle);
+}
+
+[data-theme="light"] .day-cell:hover {
+  background: #ffffff;
+  border-color: var(--border-strong);
+}
+
+[data-theme="light"] .day-cell.outside {
+  background: rgba(24, 24, 27, 0.025);
+  color: var(--text-muted);
+}
+
+[data-theme="light"] .day-cell.today {
+  background: rgba(225, 29, 72, 0.06);
+  border-color: var(--border-candy);
+}
+
+[data-theme="light"] .day-cell.selected {
+  background: linear-gradient(155deg, rgba(255, 228, 234, 0.95) 0%, #ffffff 100%);
+  border-color: var(--candy-500);
+  box-shadow: 0 6px 18px -6px rgba(225, 29, 72, 0.24);
+}
+
+[data-theme="light"] .tx-card,
+[data-theme="light"] .debt-card,
+[data-theme="light"] .preset-item,
+[data-theme="light"] .rule-item,
+[data-theme="light"] .budget-item,
+[data-theme="light"] .scope-pill,
+[data-theme="light"] .checkbox-glass-row,
+[data-theme="light"] .link-debt-box,
+[data-theme="light"] .debt-history-item,
+[data-theme="light"] .sync-status-strip,
+[data-theme="light"] .debt-modal-summary,
+[data-theme="light"] .upload-dropzone {
+  background: rgba(255, 255, 255, 0.85);
+  border-color: var(--border-subtle);
+}
+
+[data-theme="light"] .tx-card:hover,
+[data-theme="light"] .debt-card:hover,
+[data-theme="light"] .preset-item:hover,
+[data-theme="light"] .checkbox-glass-row:hover {
+  background: #ffffff;
+  border-color: var(--border-strong);
+}
+
+[data-theme="light"] .tx-card.unannotated {
+  background: rgba(254, 243, 199, 0.45);
+  border-color: var(--status-warn-border);
+}
+
+[data-theme="light"] .tx-memo,
+[data-theme="light"] .sepay-memo-box {
+  background: rgba(24, 24, 27, 0.04);
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+[data-theme="light"] .sepay-readonly-card {
+  background: rgba(255, 241, 242, 0.85);
+  border-color: var(--border-candy);
+}
+
+[data-theme="light"] .tx-edit-btn {
+  background: rgba(24, 24, 27, 0.05);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+[data-theme="light"] .tx-edit-btn:hover {
+  background: rgba(225, 29, 72, 0.10);
+  border-color: var(--border-candy);
+  color: var(--candy-700);
+}
+
+[data-theme="light"] .breakdown-track,
+[data-theme="light"] .debt-progress-track {
+  background: rgba(24, 24, 27, 0.08);
+}
+
+[data-theme="light"] .glass-dialog {
+  background: rgba(255, 255, 255, 0.98);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+[data-theme="light"] .glass-dialog::backdrop {
+  background: rgba(24, 24, 27, 0.42);
+  backdrop-filter: blur(4px);
+}
+
+[data-theme="light"] .toast {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  box-shadow: 0 12px 30px -8px rgba(24, 24, 27, 0.18);
+}
+
+[data-theme="light"] .config-notice {
+  background: rgba(254, 243, 199, 0.72);
+  border-color: var(--status-warn-border);
+  color: #78350f;
+}
+
+[data-theme="light"] .ai-chat-bubble.assistant,
+[data-theme="light"] .ai-analysis-body {
+  background: rgba(255, 255, 255, 0.88);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+[data-theme="light"] .ai-chat-bubble.user {
+  background: rgba(225, 29, 72, 0.10);
+  border-color: var(--border-candy);
+  color: var(--text-primary);
+}
+
+[data-theme="light"] .rule-keyword {
+  background: rgba(225, 29, 72, 0.09);
+  border-color: rgba(225, 29, 72, 0.24);
+  color: var(--candy-700);
+}
+
+[data-theme="light"] .skeleton {
+  background: linear-gradient(90deg, rgba(24, 24, 27, 0.05) 25%, rgba(24, 24, 27, 0.10) 50%, rgba(24, 24, 27, 0.05) 75%);
+  background-size: 200% 100%;
+}
