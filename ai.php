@@ -185,6 +185,7 @@ header('Referrer-Policy: same-origin');
     <!-- Toast Container -->
     <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
 
+    <script defer src="assets/shell.js?v=<?php echo (int) @filemtime(__DIR__ . '/assets/shell.js'); ?>"></script>
     <script type="module" src="assets/ai.js?v=<?php echo (int) @filemtime(__DIR__ . '/assets/ai.js'); ?>"></script>
   </body>
 </html>

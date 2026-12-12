@@ -231,6 +231,7 @@ header('Referrer-Policy: same-origin');
     </dialog>
 
     <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+    <script defer src="assets/shell.js?v=<?php echo (int) @filemtime(__DIR__ . '/assets/shell.js'); ?>"></script>
     <script type="module" src="assets/savings.js?v=<?php echo (int) @filemtime(__DIR__ . '/assets/savings.js'); ?>"></script>
   </body>
 </html>

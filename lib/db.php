@@ -274,6 +274,20 @@ final class FinanceDb
                 active INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
+
+            CREATE TABLE IF NOT EXISTS networth_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                snapshot_month TEXT NOT NULL UNIQUE,
+                mb_balance INTEGER NOT NULL DEFAULT 0,
+                cash_balance INTEGER NOT NULL DEFAULT 0,
+                tpbank_balance INTEGER NOT NULL DEFAULT 0,
+                receivable_total INTEGER NOT NULL DEFAULT 0,
+                payable_total INTEGER NOT NULL DEFAULT 0,
+                paylater_total INTEGER NOT NULL DEFAULT 0,
+                net_worth INTEGER NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
         ");
 
         // Backward-compatible additive migrations for existing production SQLite databases
@@ -2457,6 +2471,176 @@ final class FinanceDb
         $stmt = $this->pdo->prepare('DELETE FROM custom_categories WHERE id = ?');
         $stmt->execute([$id]);
         return $stmt->rowCount() > 0;
+    }
+
+    // =========================================================================
+    // PHASE 4: NET WORTH, WEEKLY SUMMARY & CSV EXPORT HELPERS
+    // =========================================================================
+
+    public function saveManualBalances(int $mbBalance, int $cashBalance): void
+    {
+        $this->setSyncState('manual_mb_balance', (string) max(0, $mbBalance));
+        $this->setSyncState('manual_cash_balance', (string) max(0, $cashBalance));
+        $this->setSyncState('manual_balances_updated_at', date('Y-m-d H:i:s'));
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function getNetWorthOverview(string $savingsBankAccountId = ''): array
+    {
+        $mbRow = $this->getSyncState('manual_mb_balance');
+        $cashRow = $this->getSyncState('manual_cash_balance');
+        $updRow = $this->getSyncState('manual_balances_updated_at');
+
+        $mbBalance = $mbRow !== null ? max(0, (int) $mbRow['value']) : 0;
+        $cashBalance = $cashRow !== null ? max(0, (int) $cashRow['value']) : 0;
+
+        $savings = $this->getSavingsOverview($savingsBankAccountId);
+        $tpbankBalance = (int) ($savings['bank_balance'] ?? 0);
+
+        $debts = $this->getDebtSummary();
+        $receivable = (int) ($debts['receivable_remaining'] ?? 0);
+        $payable = (int) ($debts['payable_remaining'] ?? 0);
+
+        $paylater = $this->listPaylaterPlans('open');
+        $paylaterRemaining = (int) ($paylater['summary']['total_remaining'] ?? 0);
+
+        $totalAssets = $mbBalance + $cashBalance + $tpbankBalance + $receivable;
+        $totalLiabilities = $payable + $paylaterRemaining;
+        $netWorth = $totalAssets - $totalLiabilities;
+
+        $snapStmt = $this->pdo->query('
+            SELECT id, snapshot_month, mb_balance, cash_balance, tpbank_balance,
+                   receivable_total, payable_total, paylater_total, net_worth, note, updated_at
+            FROM networth_snapshots
+            ORDER BY snapshot_month ASC
+            LIMIT 24
+        ');
+        $snapshots = [];
+        foreach ($snapStmt->fetchAll() as $r) {
+            $snapshots[] = [
+                'id' => (int) $r['id'],
+                'snapshot_month' => (string) $r['snapshot_month'],
+                'mb_balance' => (int) $r['mb_balance'],
+                'cash_balance' => (int) $r['cash_balance'],
+                'tpbank_balance' => (int) $r['tpbank_balance'],
+                'receivable_total' => (int) $r['receivable_total'],
+                'payable_total' => (int) $r['payable_total'],
+                'paylater_total' => (int) $r['paylater_total'],
+                'net_worth' => (int) $r['net_worth'],
+                'note' => (string) $r['note'],
+                'updated_at' => (string) $r['updated_at'],
+            ];
+        }
+
+        return [
+            'mb_balance' => $mbBalance,
+            'cash_balance' => $cashBalance,
+            'manual_updated_at' => $updRow['value'] ?? null,
+            'tpbank_balance' => $tpbankBalance,
+            'receivable_total' => $receivable,
+            'payable_total' => $payable,
+            'paylater_total' => $paylaterRemaining,
+            'total_assets' => $totalAssets,
+            'total_liabilities' => $totalLiabilities,
+            'net_worth' => $netWorth,
+            'snapshots' => $snapshots,
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function saveNetWorthSnapshot(string $yearMonth, string $savingsBankAccountId = '', string $note = ''): array
+    {
+        $ov = $this->getNetWorthOverview($savingsBankAccountId);
+        $stmt = $this->pdo->prepare("
+            INSERT INTO networth_snapshots (
+                snapshot_month, mb_balance, cash_balance, tpbank_balance,
+                receivable_total, payable_total, paylater_total, net_worth, note, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(snapshot_month) DO UPDATE SET
+                mb_balance = excluded.mb_balance,
+                cash_balance = excluded.cash_balance,
+                tpbank_balance = excluded.tpbank_balance,
+                receivable_total = excluded.receivable_total,
+                payable_total = excluded.payable_total,
+                paylater_total = excluded.paylater_total,
+                net_worth = excluded.net_worth,
+                note = excluded.note,
+                updated_at = datetime('now')
+        ");
+        $stmt->execute([
+            $yearMonth,
+            $ov['mb_balance'],
+            $ov['cash_balance'],
+            $ov['tpbank_balance'],
+            $ov['receivable_total'],
+            $ov['payable_total'],
+            $ov['paylater_total'],
+            $ov['net_worth'],
+            trim($note),
+        ]);
+        return $this->getNetWorthOverview($savingsBankAccountId);
+    }
+
+    /**
+     * Weekly cashflow summary (last 7 days ending on $todayYmd) for scheduled digest notifications.
+     *
+     * @return array{from_day: string, to_day: string, total_in: int, total_out: int, net: int, count_out: int}
+     */
+    public function getWeeklySummary(string $todayYmd, string $bankAccountId = '', bool $includeManual = false): array
+    {
+        $endTs = strtotime($todayYmd . ' 00:00:00') ?: time();
+        $fromDay = date('Y-m-d', $endTs - 6 * 86400);
+        $toDay = date('Y-m-d', $endTs);
+
+        $params = [$fromDay, $toDay];
+        $bankClause = '';
+        if ($bankAccountId !== '') {
+            $bankClause = $includeManual
+                ? " AND (bank_account_id = ? OR source = 'manual')"
+                : ' AND bank_account_id = ?';
+            $params[] = $bankAccountId;
+        }
+
+        $stmt = $this->pdo->prepare("
+            SELECT
+                COALESCE(SUM(CASE WHEN transfer_type = 'in' AND exclude_from_stats = 0 THEN amount ELSE 0 END), 0) AS total_in,
+                COALESCE(SUM(CASE WHEN transfer_type = 'out' AND exclude_from_stats = 0 THEN amount ELSE 0 END), 0) AS total_out,
+                SUM(CASE WHEN transfer_type = 'out' AND exclude_from_stats = 0 THEN 1 ELSE 0 END) AS count_out
+            FROM transactions
+            WHERE tx_day >= ? AND tx_day <= ?{$bankClause}
+        ");
+        $stmt->execute($params);
+        $row = $stmt->fetch() ?: [];
+        $in = (int) ($row['total_in'] ?? 0);
+        $out = (int) ($row['total_out'] ?? 0);
+        return [
+            'from_day' => $fromDay,
+            'to_day' => $toDay,
+            'total_in' => $in,
+            'total_out' => $out,
+            'net' => $in - $out,
+            'count_out' => (int) ($row['count_out'] ?? 0),
+        ];
+    }
+
+    /**
+     * Update cached balance for a bank account when a SePay webhook arrives with accumulated > 0.
+     */
+    public function updateBankAccountAccumulated(string $accountId, int $accumulated, string $txDate): void
+    {
+        if ($accountId === '' || $accumulated <= 0) {
+            return;
+        }
+        $stmt = $this->pdo->prepare("
+            UPDATE bank_accounts
+            SET accumulated = ?, last_transaction = ?, updated_at = datetime('now')
+            WHERE id = ?
+        ");
+        $stmt->execute([$accumulated, $txDate, $accountId]);
     }
 
     /**

@@ -1256,5 +1256,153 @@ runTest('Phase 3C: Custom categories, tags and AI batch suggestions', function (
     assertSameValue('#pet #thang12', $txRes['data']['item']['tags'], 'Tags persisted');
 });
 
+// Phase 4 Test A: Real-time SePay Webhook (API Key auth, dedupe, TPBank routing, OneSignal)
+runTest('Phase 4: SePay Webhook verifies auth, dedupes, routes TPBank savings and notifies', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig([
+        'default_bank_account_id' => 'mb-uuid',
+        'savings_bank_account_id' => 'tpb-uuid',
+        'sepay_webhook_api_key' => 'wh-secret-123',
+        'onesignal_app_id' => 'os-app',
+        'onesignal_rest_api_key' => 'os-key',
+        'has_onesignal_config' => true,
+        'app_public_url' => 'https://knf.example.com',
+    ]);
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', 'test', 0, 0);
+
+    $pushed = [];
+    $os = new OneSignalClient(
+        'os-app',
+        'os-key',
+        'https://api.onesignal.com/notifications',
+        function (string $url, array $headers, string $body) use (&$pushed): array {
+            $pushed[] = json_decode($body, true);
+            return ['status' => 200, 'body' => '{"id":"wh-push-1"}'];
+        }
+    );
+
+    $payload = [
+        'id' => 998877,
+        'gateway' => 'TPBank',
+        'transactionDate' => '2026-12-12 10:30:00',
+        'accountNumber' => '10004185275',
+        'transferType' => 'in',
+        'transferAmount' => 3000000,
+        'accumulated' => 18000000,
+        'content' => 'NAP QUY TIET KIEM',
+        'referenceCode' => 'FT261212001',
+    ];
+
+    // Wrong auth -> 401
+    $bad = handleApiRequest('POST', '/sepay/webhook', [], $payload, $config, $db, $sepayClient, null, $os, null, ['Authorization' => 'Apikey wrong']);
+    assertSameValue(401, $bad['status'], 'Wrong webhook key rejected');
+
+    // Valid auth -> 200, routed to TPBank savings, notified
+    $ok = handleApiRequest('POST', '/sepay/webhook', [], $payload, $config, $db, $sepayClient, null, $os, null, ['Authorization' => 'Apikey wh-secret-123']);
+    assertSameValue(200, $ok['status'], 'Valid webhook accepted');
+    assertSameValue(true, $ok['data']['success'], 'success=true');
+    assertSameValue(1, $ok['data']['inserted'], '1 tx inserted');
+    assertSameValue(true, $ok['data']['is_savings'], 'Routed to TPBank savings');
+    assertSameValue(1, count($pushed), 'OneSignal notified immediately');
+
+    // Replay same id -> deduped, no duplicate push
+    $dup = handleApiRequest('POST', '/sepay/webhook', [], $payload, $config, $db, $sepayClient, null, $os, null, ['Authorization' => 'Apikey wh-secret-123']);
+    assertSameValue(200, $dup['status'], 'Replay returns 200');
+    assertSameValue(0, $dup['data']['inserted'], 'Replay skipped');
+    assertSameValue(1, count($pushed), 'No duplicate push');
+});
+
+// Phase 4 Test B: Net Worth (manual MBBank + Cash + TPBank + Debts - PayLater) & CSV Export
+runTest('Phase 4: Net Worth overview, snapshots and UTF-8 BOM CSV export', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig(['savings_bank_account_id' => 'tpb-uuid']);
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', 'test', 0, 0);
+
+    $db->upsertBankAccounts([[
+        'id' => 'tpb-uuid',
+        'bank_short_name' => 'TPBank',
+        'account_last4' => '5275',
+        'accumulated' => 10000000,
+        'active' => 1,
+    ]]);
+
+    // Manual MBBank 5M + Cash 1M = 6M; TPBank 10M => Assets 16M
+    $bal = handleApiRequest('POST', '/networth/balances', [], [
+        'mb_balance' => 5000000,
+        'cash_balance' => 1000000,
+    ], $config, $db, $sepayClient);
+    assertSameValue(200, $bal['status'], 'Balances saved');
+    assertSameValue(16000000, $bal['data']['net_worth'], 'Net worth = 16M');
+
+    // Add 2M PayLater => Net worth drops to 14M
+    $db->createPaylaterPlan([
+        'provider' => 'SPayLater',
+        'title' => 'Đơn test',
+        'total_amount' => 2000000,
+        'purchase_date' => '2026-12-12',
+        'installments' => [['period_no' => 1, 'due_date' => '2027-01-12', 'amount' => 2000000, 'status' => 'pending']],
+    ]);
+
+    $snap = handleApiRequest('POST', '/networth/snapshot', [], ['snapshot_month' => '2026-12'], $config, $db, $sepayClient);
+    assertSameValue(201, $snap['status'], 'Snapshot saved');
+    assertSameValue(14000000, $snap['data']['net_worth'], 'Net worth after 2M paylater = 14M');
+    assertSameValue(1, count($snap['data']['snapshots']), '1 monthly snapshot recorded');
+
+    // CSV export UTF-8 BOM check
+    $csv = buildTransactionsCsv([
+        ['id' => 1, 'transaction_date' => '2026-12-12 09:00:00', 'transfer_type' => 'out', 'amount' => 50000, 'category' => 'Ăn uống', 'reason' => 'Phở bò', 'tags' => '#sang', 'note' => '', 'source' => 'manual', 'bank_brand_name' => 'Tiền mặt', 'transaction_content' => '', 'exclude_from_stats' => 0],
+    ]);
+    assertSameValue(true, str_starts_with($csv, "\xEF\xBB\xBF"), 'CSV starts with UTF-8 BOM');
+    assertSameValue(true, str_contains($csv, 'Phở bò'), 'CSV contains Vietnamese text');
+});
+
+// Phase 4 Test C: Cron Weekly Digest & Expanded AI Context
+runTest('Phase 4: Cron weekly digest on Sunday evening and expanded AI context', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig([
+        'onesignal_app_id' => 'os-app',
+        'onesignal_rest_api_key' => 'os-key',
+        'has_onesignal_config' => true,
+        'has_sepay_api_key' => false,
+        'savings_bank_account_id' => 'tpb-uuid',
+    ]);
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', '', 0, 0);
+
+    $pushed = [];
+    $os = new OneSignalClient(
+        'os-app',
+        'os-key',
+        'https://api.onesignal.com/notifications',
+        function (string $url, array $headers, string $body) use (&$pushed): array {
+            $pushed[] = json_decode($body, true);
+            return ['status' => 200, 'body' => '{"id":"wk-1"}'];
+        }
+    );
+
+    // 2026-12-13 is a Sunday, 20:00
+    $sundayTs = strtotime('2026-12-13 20:00:00');
+    $res = runSyncAndRemind($config, $db, $sepayClient, $os, $sundayTs);
+    assertSameValue(true, $res['weekly_digest_notified'], 'Weekly digest fires on Sunday >= 19:00');
+    assertSameValue(1, count($pushed), '1 weekly push sent');
+
+    // Expanded AI context includes TPBank, PayLater & Net Worth sections
+    $ctx = AiClient::buildFinancialContext(
+        '2026-12',
+        $db->getMonthSummary('2026-12'),
+        [],
+        [],
+        $db->getDebtSummary(),
+        [],
+        [
+            'savings' => $db->getSavingsOverview('tpb-uuid'),
+            'paylater' => $db->listPaylaterPlans('open'),
+            'networth' => $db->getNetWorthOverview('tpb-uuid'),
+        ]
+    );
+    assertSameValue(true, str_contains($ctx, 'QUỸ TIẾT KIỆM TPBANK'), 'AI context has TPBank');
+    assertSameValue(true, str_contains($ctx, 'QUẢN LÝ TRẢ SAU'), 'AI context has PayLater');
+    assertSameValue(true, str_contains($ctx, 'TỔNG TÀI SẢN RÒNG'), 'AI context has Net Worth');
+});
+
 echo "\nSummary: {$passed} passed, {$failed} failed\n";
 exit($failed > 0 ? 1 : 0);

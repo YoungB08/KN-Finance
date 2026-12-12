@@ -131,6 +131,10 @@ header('Referrer-Policy: same-origin');
               <span>Trả sau</span>
             </a>
 
+            <a href="networth.php" class="btn-glass btn-link-reset" title="Tài sản ròng (Net Worth) &amp; Sao lưu dữ liệu">
+              <span>Tài sản</span>
+            </a>
+
             <a href="debts.php" class="btn-glass btn-link-reset" title="Mở trang Sổ ghi nợ">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" />
@@ -671,6 +675,7 @@ header('Referrer-Policy: same-origin');
     <!-- Toast Container -->
     <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
 
+    <script defer src="assets/shell.js?v=<?php echo (int) @filemtime(__DIR__ . '/assets/shell.js'); ?>"></script>
     <script type="module" src="assets/app.js?v=<?php echo (int) @filemtime(__DIR__ . '/assets/app.js'); ?>"></script>
   </body>
 </html>

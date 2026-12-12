@@ -263,6 +263,124 @@ function runSyncAndRemind(
             }
         }
 
+        // 4) Weekly digest (Sunday >= 19:00) & Monthly digest (last day of month >= 20:00)
+        $result['weekly_digest_notified'] = false;
+        $result['monthly_digest_notified'] = false;
+        $dayOfWeek = (int) date('w', $nowTs); // 0 = Sunday
+        if ($dayOfWeek === 0 && $hour >= 19) {
+            $weekKey = date('o-W', $nowTs);
+            $lastWk = $db->getSyncState('last_weekly_digest_week');
+            if ($lastWk === null || $lastWk['value'] !== $weekKey) {
+                $wk = $db->getWeeklySummary($todayYmd, $lockedBankId, $lockedBankId !== '');
+                $duePlCnt = count($db->listDuePaylaterInstallmentsForReminder($todayYmd, 7));
+                $dueDebtCnt = count($db->listDueDebtsForReminder($todayYmd, 7));
+                $title = 'KN Finance — Tổng kết tuần';
+                $message = sprintf(
+                    '7 ngày qua (%s→%s): Thu +%s ₫ · Chi -%s ₫ · Ròng %s%s ₫. Tuần tới có %d kỳ trả sau & %d khoản nợ đến hạn.',
+                    substr($wk['from_day'], 5),
+                    substr($wk['to_day'], 5),
+                    number_format($wk['total_in'], 0, ',', '.'),
+                    number_format($wk['total_out'], 0, ',', '.'),
+                    $wk['net'] >= 0 ? '+' : '-',
+                    number_format(abs($wk['net']), 0, ',', '.'),
+                    $duePlCnt,
+                    $dueDebtCnt
+                );
+                try {
+                    $res = $oneSignal->sendPush($title, $message, $appPublicUrl !== '' ? $appPublicUrl . '/budgets.php' : '');
+                    $db->setSyncState('last_weekly_digest_week', $weekKey);
+                    $db->logNotification([
+                        'kind' => 'cron_weekly_digest',
+                        'title' => $title,
+                        'message' => $message,
+                        'target_url' => $appPublicUrl !== '' ? $appPublicUrl . '/budgets.php' : '',
+                        'status' => 'sent',
+                        'provider_id' => (string) ($res['id'] ?? ''),
+                        'created_at' => date('Y-m-d H:i:s', $nowTs),
+                    ]);
+                    $result['weekly_digest_notified'] = true;
+                } catch (OneSignalException $e) {
+                    $db->logNotification([
+                        'kind' => 'cron_weekly_digest',
+                        'title' => $title,
+                        'message' => $message,
+                        'status' => 'failed',
+                        'error_text' => $e->getMessage(),
+                        'created_at' => date('Y-m-d H:i:s', $nowTs),
+                    ]);
+                }
+            }
+        }
+
+        if ((int) date('j', $nowTs) === (int) date('t', $nowTs) && $hour >= 20) {
+            $lastMo = $db->getSyncState('last_monthly_digest_month');
+            if ($lastMo === null || $lastMo['value'] !== $currentYm) {
+                $ms = $db->getMonthSummary($currentYm, $lockedBankId, $lockedBankId !== '');
+                $sav = $db->getSavingsOverview(trim((string) ($config['savings_bank_account_id'] ?? '')));
+                $t = $ms['totals'];
+                $title = "KN Finance — Tổng kết tháng {$currentYm}";
+                $message = sprintf(
+                    'Tháng %s: Thu +%s ₫ · Chi -%s ₫ · Ròng %s%s ₫ · Quỹ TPBank: %s ₫.',
+                    $currentYm,
+                    number_format((int) $t['total_in'], 0, ',', '.'),
+                    number_format((int) $t['total_out'], 0, ',', '.'),
+                    ((int) $t['net']) >= 0 ? '+' : '-',
+                    number_format(abs((int) $t['net']), 0, ',', '.'),
+                    number_format((int) ($sav['bank_balance'] ?? 0), 0, ',', '.')
+                );
+                try {
+                    $res = $oneSignal->sendPush($title, $message, $appPublicUrl !== '' ? $appPublicUrl . '/networth.php' : '');
+                    $db->setSyncState('last_monthly_digest_month', $currentYm);
+                    $db->logNotification([
+                        'kind' => 'cron_monthly_digest',
+                        'title' => $title,
+                        'message' => $message,
+                        'target_url' => $appPublicUrl !== '' ? $appPublicUrl . '/networth.php' : '',
+                        'status' => 'sent',
+                        'provider_id' => (string) ($res['id'] ?? ''),
+                        'created_at' => date('Y-m-d H:i:s', $nowTs),
+                    ]);
+                    $result['monthly_digest_notified'] = true;
+                } catch (OneSignalException $e) {
+                    $db->logNotification([
+                        'kind' => 'cron_monthly_digest',
+                        'title' => $title,
+                        'message' => $message,
+                        'status' => 'failed',
+                        'error_text' => $e->getMessage(),
+                        'created_at' => date('Y-m-d H:i:s', $nowTs),
+                    ]);
+                }
+            }
+        }
+
+        // 5) Daily rotating SQLite backup (keeps last 7 daily files in storage/backups)
+        $dbPath = (string) ($config['db_path'] ?? '');
+        if ($dbPath !== '' && $dbPath !== ':memory:' && is_file($dbPath)) {
+            $lastBk = $db->getSyncState('last_db_backup_day');
+            if ($lastBk === null || $lastBk['value'] !== $todayYmd) {
+                $bkDir = dirname($dbPath) . DIRECTORY_SEPARATOR . 'backups';
+                if (!is_dir($bkDir)) {
+                    @mkdir($bkDir, 0755, true);
+                }
+                if (is_dir($bkDir)) {
+                    $ht = $bkDir . DIRECTORY_SEPARATOR . '.htaccess';
+                    if (!is_file($ht)) {
+                        @file_put_contents($ht, "Require all denied\nDeny from all\n");
+                    }
+                    $dest = $bkDir . DIRECTORY_SEPARATOR . 'kn-finance-' . $todayYmd . '.sqlite';
+                    if (@copy($dbPath, $dest)) {
+                        $db->setSyncState('last_db_backup_day', $todayYmd);
+                        $files = glob($bkDir . DIRECTORY_SEPARATOR . 'kn-finance-*.sqlite') ?: [];
+                        rsort($files);
+                        foreach (array_slice($files, 7) as $oldFile) {
+                            @unlink($oldFile);
+                        }
+                    }
+                }
+            }
+        }
+
         return $result;
     };
 
@@ -270,7 +388,12 @@ function runSyncAndRemind(
     $unannotated = $db->countUnannotatedTransactions($lockedBankId, $lockedBankId !== '');
     $debtDueNotified = $checkAndNotifyDueDebts();
     $phase2Notifs = $checkBudgetsAndBills();
-    $anyExtraNotified = $debtDueNotified || $phase2Notifs['budget_notified'] || $phase2Notifs['bill_notified'] || !empty($phase2Notifs['paylater_notified']);
+    $anyExtraNotified = $debtDueNotified
+        || $phase2Notifs['budget_notified']
+        || $phase2Notifs['bill_notified']
+        || !empty($phase2Notifs['paylater_notified'])
+        || !empty($phase2Notifs['weekly_digest_notified'])
+        || !empty($phase2Notifs['monthly_digest_notified']);
 
     if ($inserted === 0 && $unannotated === 0) {
         $db->setSyncState('last_remind_ts', '0');
@@ -281,6 +404,8 @@ function runSyncAndRemind(
             'budget_notified' => $phase2Notifs['budget_notified'],
             'bill_notified' => $phase2Notifs['bill_notified'],
             'paylater_notified' => !empty($phase2Notifs['paylater_notified']),
+            'weekly_digest_notified' => !empty($phase2Notifs['weekly_digest_notified']),
+            'monthly_digest_notified' => !empty($phase2Notifs['monthly_digest_notified']),
             'fetched' => $fetched,
             'inserted' => 0,
             'unannotated' => 0,

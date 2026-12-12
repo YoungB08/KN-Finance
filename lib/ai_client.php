@@ -405,7 +405,8 @@ final class AiClient
         array $prevSummary,
         array $recentTxs,
         array $debtSummary,
-        array $openDebts
+        array $openDebts,
+        array $extra = []
     ): string {
         $fmt = static fn (int $n): string => number_format($n, 0, ',', '.') . ' ₫';
         $t = $monthSummary['totals'] ?? [];
@@ -495,6 +496,57 @@ final class AiClient
                 );
                 $shownDebts++;
             }
+        }
+
+        // Extra Phase 2/3/4 context: TPBank Savings, PayLater, Monthly Budgets & Net Worth
+        if (!empty($extra['savings']) && is_array($extra['savings'])) {
+            $sav = $extra['savings'];
+            $lines[] = '=== QUỸ TIẾT KIỆM TPBANK ===';
+            $lines[] = '- Số dư TPBank hiện tại: ' . $fmt((int) ($sav['bank_balance'] ?? 0));
+            $lines[] = '- Đã chia vào các hũ: ' . $fmt((int) ($sav['allocated_total'] ?? 0))
+                . ' / Mục tiêu: ' . $fmt((int) ($sav['target_total'] ?? 0))
+                . ' (' . (float) ($sav['overall_percent'] ?? 0) . '%)';
+            foreach (array_slice((array) ($sav['goals'] ?? []), 0, 8) as $g) {
+                $lines[] = sprintf(
+                    '  * Hũ %s: %s / %s (%s%%)',
+                    (string) ($g['name'] ?? ''),
+                    $fmt((int) ($g['current_amount'] ?? 0)),
+                    $fmt((int) ($g['target_amount'] ?? 0)),
+                    (float) ($g['percent'] ?? 0)
+                );
+            }
+        }
+
+        if (!empty($extra['paylater']) && is_array($extra['paylater'])) {
+            $plSum = $extra['paylater']['summary'] ?? [];
+            $lines[] = '=== QUẢN LÝ TRẢ SAU (BNPL) ===';
+            $lines[] = '- Tổng dư nợ trả sau còn lại: ' . $fmt((int) ($plSum['total_remaining'] ?? 0))
+                . ' (' . (int) ($plSum['open_plans'] ?? 0) . ' khoản)';
+            $lines[] = '- Phải trả trong tháng này: ' . $fmt((int) ($plSum['due_this_month'] ?? 0))
+                . ' · Quá hạn: ' . (int) ($plSum['overdue_count'] ?? 0)
+                . ' kỳ · Sắp hạn 3 ngày: ' . (int) ($plSum['due_soon_count'] ?? 0) . ' kỳ';
+        }
+
+        if (!empty($extra['budgets']) && is_array($extra['budgets'])) {
+            $lines[] = "=== NGÂN SÁCH THÁNG {$yearMonth} ===";
+            foreach (array_slice($extra['budgets'], 0, 12) as $b) {
+                $lines[] = sprintf(
+                    '- %s: đã chi %s / hạn mức %s (%s%% — %s)',
+                    (string) ($b['category'] ?? ''),
+                    $fmt((int) ($b['spent_amount'] ?? 0)),
+                    $fmt((int) ($b['limit_amount'] ?? 0)),
+                    (float) ($b['percent'] ?? 0),
+                    (string) ($b['status'] ?? 'ok')
+                );
+            }
+        }
+
+        if (!empty($extra['networth']) && is_array($extra['networth'])) {
+            $nw = $extra['networth'];
+            $lines[] = '=== TỔNG TÀI SẢN RÒNG (NET WORTH) ===';
+            $lines[] = '- Tài sản ròng ước tính: ' . $fmt((int) ($nw['net_worth'] ?? 0))
+                . ' (Tổng tài sản: ' . $fmt((int) ($nw['total_assets'] ?? 0))
+                . ' − Tổng nợ/trả sau: ' . $fmt((int) ($nw['total_liabilities'] ?? 0)) . ')';
         }
 
         return implode("\n", $lines);

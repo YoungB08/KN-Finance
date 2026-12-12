@@ -8,11 +8,61 @@ require_once __DIR__ . '/lib/onesignal_client.php';
 require_once __DIR__ . '/lib/ai_client.php';
 
 /**
+ * Build an Excel-friendly UTF-8 BOM CSV string from transaction rows.
+ *
+ * @param array<int, array<string, mixed>> $items
+ */
+function buildTransactionsCsv(array $items): string
+{
+    $fp = fopen('php://temp', 'r+');
+    if ($fp === false) {
+        return '';
+    }
+    // UTF-8 BOM so Microsoft Excel renders Vietnamese diacritics cleanly
+    fwrite($fp, "\xEF\xBB\xBF");
+    fputcsv($fp, [
+        'ID',
+        'Ngày giờ',
+        'Loại',
+        'Số tiền (VNĐ)',
+        'Danh mục',
+        'Lý do',
+        'Thẻ #tag',
+        'Ghi chú',
+        'Nguồn',
+        'Ngân hàng',
+        'Nội dung CK',
+        'Không tính thu/chi',
+    ]);
+    foreach ($items as $tx) {
+        fputcsv($fp, [
+            $tx['id'] ?? '',
+            $tx['transaction_date'] ?? '',
+            ($tx['transfer_type'] ?? 'out') === 'in' ? 'Tiền vào' : 'Tiền ra',
+            $tx['amount'] ?? 0,
+            $tx['category'] ?? '',
+            $tx['reason'] ?? '',
+            $tx['tags'] ?? '',
+            $tx['note'] ?? '',
+            ($tx['source'] ?? '') === 'sepay' ? 'SePay' : 'Thủ công',
+            trim(($tx['bank_brand_name'] ?? '') . (!empty($tx['account_last4']) ? ' ••••' . $tx['account_last4'] : '')),
+            $tx['transaction_content'] ?? '',
+            !empty($tx['exclude_from_stats']) ? 'Có' : 'Không',
+        ]);
+    }
+    rewind($fp);
+    $csv = stream_get_contents($fp);
+    fclose($fp);
+    return is_string($csv) ? $csv : '';
+}
+
+/**
  * Core API dispatcher — separated from SAPI output so automated CLI tests can call it directly.
  *
  * @param array<string, mixed> $config
  * @param array<string, mixed> $query
  * @param array<string, mixed> $body
+ * @param array<string, string> $requestHeaders
  * @return array{status: int, data: array<string, mixed>}
  */
 function handleApiRequest(
@@ -25,7 +75,9 @@ function handleApiRequest(
     SepayClient $sepayClient,
     ?int $nowTimestamp = null,
     ?OneSignalClient $oneSignalClient = null,
-    ?AiClient $aiClient = null
+    ?AiClient $aiClient = null,
+    array $requestHeaders = [],
+    string $rawBody = ''
 ): array {
     $method = strtoupper($method);
     $route = '/' . ltrim(trim($route), '/');
@@ -1255,6 +1307,191 @@ function handleApiRequest(
             return ['status' => 200, 'data' => ['suggestions' => $suggestions, 'total' => count($suggestions)]];
         }
 
+        // POST /sepay/webhook — Real-time SePay Webhook receiver (API Key or HMAC-SHA256)
+        if ($method === 'POST' && $route === '/sepay/webhook') {
+            $normHeaders = array_change_key_case($requestHeaders, CASE_LOWER);
+            $expectedApiKey = trim((string) ($config['sepay_webhook_api_key'] ?? ''));
+            $expectedSecret = trim((string) ($config['sepay_webhook_secret'] ?? ''));
+
+            if ($expectedApiKey === '' && $expectedSecret === '') {
+                return [
+                    'status' => 503,
+                    'data' => [
+                        'success' => false,
+                        'error' => 'Chưa cấu hình SEPAY_WEBHOOK_API_KEY hoặc SEPAY_WEBHOOK_SECRET trong .env.',
+                    ],
+                ];
+            }
+
+            $authOk = false;
+            // 1) Check HMAC-SHA256 signature if configured
+            if ($expectedSecret !== '' && !empty($normHeaders['x-sepay-signature']) && !empty($normHeaders['x-sepay-timestamp'])) {
+                $tsHeader = (int) $normHeaders['x-sepay-timestamp'];
+                if (abs($nowTs - $tsHeader) <= 300) {
+                    $sigHeader = trim((string) $normHeaders['x-sepay-signature']);
+                    $expectedSig = 'sha256=' . hash_hmac('sha256', $tsHeader . '.' . $rawBody, $expectedSecret);
+                    if (hash_equals($expectedSig, $sigHeader)) {
+                        $authOk = true;
+                    }
+                }
+            }
+            // 2) Check API Key header ("Authorization: Apikey <key>")
+            if (!$authOk && $expectedApiKey !== '') {
+                $authHeader = trim((string) ($normHeaders['authorization'] ?? ''));
+                if (preg_match('/^(?:Apikey|Bearer)\s+(.+)$/i', $authHeader, $am) === 1) {
+                    if (hash_equals($expectedApiKey, trim($am[1]))) {
+                        $authOk = true;
+                    }
+                }
+            }
+
+            if (!$authOk) {
+                return ['status' => 401, 'data' => ['success' => false, 'error' => 'Unauthorized webhook signature or API key.']];
+            }
+
+            $sepayId = trim((string) ($body['id'] ?? ''));
+            $transferType = strtolower(trim((string) ($body['transferType'] ?? '')));
+            $amount = (int) round((float) ($body['transferAmount'] ?? 0));
+            $txDate = trim((string) ($body['transactionDate'] ?? ''));
+            $txDay = FinanceDb::extractTxDay($txDate);
+
+            if ($sepayId === '' || ($transferType !== 'in' && $transferType !== 'out') || $amount <= 0 || $txDay === '') {
+                return ['status' => 400, 'data' => ['success' => false, 'error' => 'Invalid SePay webhook payload.']];
+            }
+
+            $gateway = trim((string) ($body['gateway'] ?? ''));
+            $accLast4 = FinanceDb::maskAccountLast4((string) ($body['accountNumber'] ?? ''));
+            $accumulated = isset($body['accumulated']) && $body['accumulated'] !== null && $body['accumulated'] !== ''
+                ? (int) round((float) $body['accumulated'])
+                : null;
+
+            $savingsBankId = trim((string) ($config['savings_bank_account_id'] ?? ''));
+            $isTpbankSavings = false;
+            if ($savingsBankId !== '') {
+                $savAccs = $db->listBankAccounts($savingsBankId);
+                $savLast4 = count($savAccs) > 0 ? (string) ($savAccs[0]['account_last4'] ?? '') : '';
+                if (($savLast4 !== '' && $savLast4 === $accLast4) || stripos($gateway, 'TPB') !== false) {
+                    $isTpbankSavings = true;
+                }
+            }
+
+            $targetBankId = $isTpbankSavings ? $savingsBankId : $lockedBankId;
+            $row = [
+                'sepay_id' => $sepayId,
+                'bank_account_id' => $targetBankId,
+                'bank_brand_name' => $gateway,
+                'account_last4' => $accLast4,
+                'transfer_type' => $transferType,
+                'amount' => $amount,
+                'accumulated' => $accumulated,
+                'transaction_date' => $txDate,
+                'tx_day' => $txDay,
+                'transaction_content' => trim((string) ($body['content'] ?? ($body['description'] ?? ''))),
+                'reference_number' => trim((string) ($body['referenceCode'] ?? '')),
+                'payment_code' => trim((string) ($body['code'] ?? '')),
+                'reason' => $isTpbankSavings ? ($transferType === 'in' ? 'Nạp quỹ tiết kiệm TPBank' : 'Rút quỹ tiết kiệm TPBank') : '',
+                'category' => $isTpbankSavings ? 'Đầu tư' : ($transferType === 'in' ? 'Thu nhập' : 'Chưa phân loại'),
+                'note' => '',
+                'exclude_from_stats' => $isTpbankSavings ? 1 : 0,
+            ];
+
+            $insertRes = $db->insertSepayTransactions([$row]);
+            if ($isTpbankSavings && $accumulated !== null && $accumulated > 0) {
+                $db->updateBankAccountAccumulated($savingsBankId, $accumulated, $txDate);
+            }
+            $db->setSyncState('last_sync_at', $formatNow());
+
+            $pushSent = false;
+            if ($insertRes['inserted'] > 0) {
+                $osClient = $oneSignalClient ?? new OneSignalClient(
+                    (string) ($config['onesignal_app_id'] ?? ''),
+                    (string) ($config['onesignal_rest_api_key'] ?? '')
+                );
+                if ($osClient->isConfigured()) {
+                    $appPublicUrl = trim((string) ($config['app_public_url'] ?? ''));
+                    if ($isTpbankSavings) {
+                        $sign = $transferType === 'in' ? '+' : '-';
+                        $title = 'KN Finance — Biến động Quỹ TPBank';
+                        $msg = "{$sign}" . number_format($amount, 0, ',', '.') . ' ₫ tại TPBank'
+                            . ($accumulated !== null ? ' · Số dư: ' . number_format($accumulated, 0, ',', '.') . ' ₫' : '');
+                        $url = $appPublicUrl !== '' ? $appPublicUrl . '/savings.php' : '';
+                    } else {
+                        $unannotated = $db->countUnannotatedTransactions($lockedBankId, $lockedBankId !== '');
+                        $payload = OneSignalClient::buildNewTxNotification($insertRes['inserted_rows'], $unannotated);
+                        $title = $payload['title'];
+                        $msg = $payload['message'];
+                        $url = $appPublicUrl !== '' ? $appPublicUrl . '/?filter=unannotated' : '';
+                    }
+                    try {
+                        $pRes = $osClient->sendPush($title, $msg, $url);
+                        $pushSent = true;
+                        $db->setSyncState('last_remind_ts', (string) $nowTs);
+                        $db->logNotification([
+                            'kind' => 'webhook_sepay',
+                            'title' => $title,
+                            'message' => $msg,
+                            'target_url' => $url,
+                            'status' => 'sent',
+                            'provider_id' => (string) ($pRes['id'] ?? ''),
+                            'created_at' => $formatNow(),
+                        ]);
+                    } catch (OneSignalException $e) {
+                        $db->logNotification([
+                            'kind' => 'webhook_sepay',
+                            'title' => $title,
+                            'message' => $msg,
+                            'target_url' => $url,
+                            'status' => 'failed',
+                            'error_text' => $e->getMessage(),
+                            'created_at' => $formatNow(),
+                        ]);
+                    }
+                }
+            }
+
+            return [
+                'status' => 200,
+                'data' => [
+                    'success' => true,
+                    'inserted' => $insertRes['inserted'],
+                    'skipped' => $insertRes['skipped'],
+                    'is_savings' => $isTpbankSavings,
+                    'notified' => $pushSent,
+                ],
+            ];
+        }
+
+        // GET /networth — Net worth overview & monthly snapshots
+        if ($method === 'GET' && $route === '/networth') {
+            $savingsBankId = trim((string) ($config['savings_bank_account_id'] ?? ''));
+            return ['status' => 200, 'data' => $db->getNetWorthOverview($savingsBankId)];
+        }
+
+        // POST /networth/balances — Save manual MBBank & Cash balances (since MBBank SePay returns accumulated=0)
+        if ($method === 'POST' && $route === '/networth/balances') {
+            $mbRaw = $body['mb_balance'] ?? 0;
+            $cashRaw = $body['cash_balance'] ?? 0;
+            $mbClean = preg_replace('/[^\d]/', '', (string) $mbRaw);
+            $cashClean = preg_replace('/[^\d]/', '', (string) $cashRaw);
+            $mbVal = $mbClean !== null && $mbClean !== '' ? (int) $mbClean : 0;
+            $cashVal = $cashClean !== null && $cashClean !== '' ? (int) $cashClean : 0;
+
+            $db->saveManualBalances($mbVal, $cashVal);
+            $savingsBankId = trim((string) ($config['savings_bank_account_id'] ?? ''));
+            return ['status' => 200, 'data' => $db->getNetWorthOverview($savingsBankId)];
+        }
+
+        // POST /networth/snapshot — Record a monthly net worth snapshot
+        if ($method === 'POST' && $route === '/networth/snapshot') {
+            $month = trim((string) ($body['snapshot_month'] ?? date('Y-m', $nowTs)));
+            if (preg_match($monthRe, $month) !== 1) {
+                return ['status' => 400, 'data' => ['error' => 'Tháng lưu snapshot phải có định dạng YYYY-MM.']];
+            }
+            $note = mb_substr(trim((string) ($body['note'] ?? '')), 0, 240, 'UTF-8');
+            $savingsBankId = trim((string) ($config['savings_bank_account_id'] ?? ''));
+            return ['status' => 201, 'data' => $db->saveNetWorthSnapshot($month, $savingsBankId, $note)];
+        }
+
         // GET /debts
         if ($method === 'GET' && $route === '/debts') {
             $direction = strtolower(trim((string) ($query['direction'] ?? '')));
@@ -1633,6 +1870,13 @@ function handleApiRequest(
                 'limit' => 50,
             ]);
             $debtData = $db->listDebts(['status' => 'open', 'limit' => 20]);
+            $savingsBankId = trim((string) ($config['savings_bank_account_id'] ?? ''));
+            $aiExtra = [
+                'savings' => $db->getSavingsOverview($savingsBankId),
+                'paylater' => $db->listPaylaterPlans('open', date('Y-m-d', $nowTs)),
+                'budgets' => $db->listBudgetsWithProgress($month, $bankAccountId, $lockedBankId !== ''),
+                'networth' => $db->getNetWorthOverview($savingsBankId),
+            ];
 
             $context = AiClient::buildFinancialContext(
                 $month,
@@ -1640,7 +1884,8 @@ function handleApiRequest(
                 $prevSummary,
                 $recentTxs,
                 $debtData['summary'],
-                $debtData['items']
+                $debtData['items'],
+                $aiExtra
             );
 
             $systemPrompt = implode("\n", [
@@ -1728,6 +1973,13 @@ function handleApiRequest(
                 'limit' => 50,
             ]);
             $debtData = $db->listDebts(['status' => 'open', 'limit' => 20]);
+            $savingsBankId = trim((string) ($config['savings_bank_account_id'] ?? ''));
+            $aiExtra = [
+                'savings' => $db->getSavingsOverview($savingsBankId),
+                'paylater' => $db->listPaylaterPlans('open', date('Y-m-d', $nowTs)),
+                'budgets' => $db->listBudgetsWithProgress($month, $bankAccountId, $lockedBankId !== ''),
+                'networth' => $db->getNetWorthOverview($savingsBankId),
+            ];
 
             $context = AiClient::buildFinancialContext(
                 $month,
@@ -1735,7 +1987,8 @@ function handleApiRequest(
                 $prevSummary,
                 $recentTxs,
                 $debtData['summary'],
-                $debtData['items']
+                $debtData['items'],
+                $aiExtra
             );
 
             $systemPrompt = implode("\n", [
@@ -1830,17 +2083,75 @@ if (PHP_SAPI !== 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE
         $pathInfo = (string) ($_SERVER['PATH_INFO'] ?? '');
         $route = $pathInfo !== '' ? $pathInfo : '/';
     }
+    $normRoute = '/' . ltrim(trim($route), '/');
+    $normRoute = rtrim($normRoute, '/') ?: '/';
+
+    // Download endpoints (CSV export & SQLite DB backup)
+    if ($method === 'GET' && $normRoute === '/export/csv') {
+        $month = trim((string) ($_GET['month'] ?? date('Y-m')));
+        if (preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $month) !== 1) {
+            http_response_code(400);
+            echo json_encode(['error' => 'Tham số month phải có định dạng YYYY-MM.'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+        $lockedId = trim((string) ($config['default_bank_account_id'] ?? ''));
+        $items = $db->listTransactions([
+            'month' => $month,
+            'bankAccountId' => $lockedId,
+            'includeManual' => $lockedId !== '',
+            'limit' => 500,
+        ]);
+        header('Content-Type: text/csv; charset=utf-8');
+        header('Content-Disposition: attachment; filename="kn-finance-' . $month . '.csv"');
+        echo buildTransactionsCsv($items);
+        exit;
+    }
+
+    if ($method === 'GET' && $normRoute === '/backup/sqlite') {
+        $dbFile = (string) ($config['db_path'] ?? '');
+        if ($dbFile === '' || $dbFile === ':memory:' || !is_file($dbFile) || !is_readable($dbFile)) {
+            http_response_code(404);
+            echo json_encode(['error' => 'Không tìm thấy file cơ sở dữ liệu để sao lưu.'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+        $filename = 'kn-finance-backup-' . date('Ymd-His') . '.sqlite';
+        header('Content-Type: application/octet-stream');
+        header('Content-Disposition: attachment; filename="' . $filename . '"');
+        header('Content-Length: ' . (string) filesize($dbFile));
+        readfile($dbFile);
+        exit;
+    }
 
     $rawBody = file_get_contents('php://input');
+    $rawBodyStr = is_string($rawBody) ? $rawBody : '';
     $body = [];
-    if (is_string($rawBody) && trim($rawBody) !== '') {
-        $decoded = json_decode($rawBody, true);
+    if (trim($rawBodyStr) !== '') {
+        $decoded = json_decode($rawBodyStr, true);
         if (is_array($decoded)) {
             $body = $decoded;
         }
     }
 
-    $response = handleApiRequest($method, $route, $_GET, $body, $config, $db, $sepayClient);
+    $reqHeaders = [];
+    if (function_exists('getallheaders')) {
+        foreach ((array) getallheaders() as $hk => $hv) {
+            $reqHeaders[strtolower((string) $hk)] = (string) $hv;
+        }
+    }
+    if (!isset($reqHeaders['authorization'])) {
+        $authVal = (string) ($_SERVER['HTTP_AUTHORIZATION'] ?? ($_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? ''));
+        if ($authVal !== '') {
+            $reqHeaders['authorization'] = $authVal;
+        }
+    }
+    if (!isset($reqHeaders['x-sepay-signature']) && !empty($_SERVER['HTTP_X_SEPAY_SIGNATURE'])) {
+        $reqHeaders['x-sepay-signature'] = (string) $_SERVER['HTTP_X_SEPAY_SIGNATURE'];
+    }
+    if (!isset($reqHeaders['x-sepay-timestamp']) && !empty($_SERVER['HTTP_X_SEPAY_TIMESTAMP'])) {
+        $reqHeaders['x-sepay-timestamp'] = (string) $_SERVER['HTTP_X_SEPAY_TIMESTAMP'];
+    }
+
+    $response = handleApiRequest($method, $route, $_GET, $body, $config, $db, $sepayClient, null, null, null, $reqHeaders, $rawBodyStr);
     http_response_code($response['status']);
     echo json_encode($response['data'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 }

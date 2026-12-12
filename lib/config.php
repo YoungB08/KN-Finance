@@ -134,6 +134,8 @@ function loadAppConfig(?string $baseDir = null, ?array $overrideEnv = null): arr
         'has_sepay_api_key' => $sepayApiKey !== '',
         'default_bank_account_id' => $get('SEPAY_DEFAULT_BANK_ACCOUNT_ID', ''),
         'savings_bank_account_id' => $get('SEPAY_SAVINGS_BANK_ACCOUNT_ID', ''),
+        'sepay_webhook_api_key' => $get('SEPAY_WEBHOOK_API_KEY', ''),
+        'sepay_webhook_secret' => $get('SEPAY_WEBHOOK_SECRET', ''),
         'auto_sync_on_reload' => $autoSyncEnabled,
         'auto_sync_cooldown_seconds' => $cooldown,
         'auto_sync_days' => $autoSyncDays,

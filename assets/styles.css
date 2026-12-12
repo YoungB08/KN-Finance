@@ -2631,3 +2631,93 @@ textarea:focus-visible,
   background: linear-gradient(90deg, #f1f5f9 25%, #e2e8f0 50%, #f1f5f9 75%);
   background-size: 200% 100%;
 }
+
+
+/* =========================================================================
+   MOBILE BOTTOM TAB BAR (iOS PWA native-like navigation)
+   ========================================================================= */
+.mobile-tab-bar {
+  display: none;
+}
+
+.mobile-more-sheet {
+  position: fixed;
+  right: 0.75rem;
+  bottom: calc(4.75rem + env(safe-area-inset-bottom));
+  z-index: 55;
+  min-width: 15.5rem;
+  padding: 0.5rem;
+  border-radius: var(--radius-2xl);
+  background: var(--glass-bg-strong);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-glass-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.mobile-sheet-link {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.65rem 0.85rem;
+  border: 0;
+  border-radius: var(--radius-xl);
+  background: transparent;
+  color: var(--text-primary);
+  text-decoration: none;
+  font-size: 0.875rem;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mobile-sheet-link:hover {
+  background: var(--status-out-bg);
+  color: var(--status-out-text);
+}
+
+@media (max-width: 959px) {
+  .app-shell {
+    padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
+  }
+
+  .mobile-tab-bar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 50;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    padding: 0.35rem 0.35rem calc(0.45rem + env(safe-area-inset-bottom));
+    background: var(--glass-bg-strong);
+    border-top: 1px solid var(--border-subtle);
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    box-shadow: 0 -6px 24px -10px rgba(15, 23, 42, 0.16);
+  }
+
+  .mobile-tab-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.2rem;
+    padding: 0.35rem 0.2rem;
+    border: 0;
+    border-radius: var(--radius-xl);
+    background: transparent;
+    color: var(--text-secondary);
+    text-decoration: none;
+    font-size: 0.6875rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .mobile-tab-item.active {
+    color: var(--candy-600);
+    background: var(--status-out-bg);
+  }
+}
