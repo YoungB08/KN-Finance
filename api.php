@@ -1307,6 +1307,13 @@ function handleApiRequest(
             return ['status' => 200, 'data' => ['suggestions' => $suggestions, 'total' => count($suggestions)]];
         }
 
+        // POST /sepay/dedupe — Preview or safely remove duplicate SePay transactions (keeping annotated/UUID rows)
+        if ($method === 'POST' && $route === '/sepay/dedupe') {
+            $dryRun = !array_key_exists('dry_run', $body) || !empty($body['dry_run']);
+            $res = $db->deduplicateSepayTransactions($dryRun);
+            return ['status' => 200, 'data' => $res];
+        }
+
         // POST /sepay/webhook — Real-time SePay Webhook receiver (API Key or HMAC-SHA256)
         if ($method === 'POST' && $route === '/sepay/webhook') {
             $normHeaders = array_change_key_case($requestHeaders, CASE_LOWER);

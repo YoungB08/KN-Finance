@@ -1436,5 +1436,60 @@ runTest('Phase 4: Cron weekly digest on Sunday evening and expanded AI context',
     assertSameValue(true, str_contains($ctx, 'TỔNG TÀI SẢN RÒNG'), 'AI context has Net Worth');
 });
 
+// Phase 4 Test D: Cross-source dedupe between SePay Webhook (numeric ID) & SePay API v2 (UUID) + /sepay/dedupe
+runTest('Phase 4: Cross-source dedupe prevents Webhook vs API v2 duplicates and /sepay/dedupe cleans old duplicates', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig([
+        'default_bank_account_id' => 'mb-uuid',
+        'sepay_webhook_api_key' => 'wh-key',
+    ]);
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', 'test', 0, 0);
+
+    // 1. Webhook arrives first with numeric ID "900123"
+    $whRes = handleApiRequest('POST', '/sepay/webhook', [], [
+        'id' => 900123,
+        'gateway' => 'MBBank',
+        'transactionDate' => '2026-12-13 10:00:00',
+        'accountNumber' => '4523151108',
+        'transferType' => 'out',
+        'transferAmount' => 55000,
+        'content' => 'MUA CAFE SANG',
+        'referenceCode' => 'FT26347000111',
+    ], $config, $db, $sepayClient, null, null, null, ['Authorization' => 'Apikey wh-key']);
+    assertSameValue(200, $whRes['status'], 'Webhook ok');
+    assertSameValue(1, $whRes['data']['inserted'], '1 row inserted from webhook');
+
+    // User annotates the webhook row
+    $txs1 = $db->listTransactions(['month' => '2026-12']);
+    assertSameValue(1, count($txs1), 'Exactly 1 row');
+    $db->updateTransaction($txs1[0]['id'], ['reason' => 'Cafe sáng với bạn', 'category' => 'Ăn uống']);
+
+    // 2. API v2 Sync arrives later with UUID sepay_id for the exact same transfer
+    $syncIns = $db->insertSepayTransactions([[
+        'sepay_id' => 'aaaa1111-bbbb-2222-cccc-333344445555',
+        'bank_account_id' => 'mb-uuid',
+        'bank_brand_name' => 'MBBank',
+        'account_last4' => '1108',
+        'transfer_type' => 'out',
+        'amount' => 55000,
+        'transaction_date' => '2026-12-13 10:00:00',
+        'tx_day' => '2026-12-13',
+        'transaction_content' => 'MUA CAFE SANG',
+        'reference_number' => 'FT26347000111',
+    ]]);
+    assertSameValue(0, $syncIns['inserted'], 'API v2 sync must NOT create duplicate');
+    assertSameValue(1, $syncIns['skipped'], 'API v2 sync skipped duplicate');
+
+    // Verify user reason is preserved and sepay_id was upgraded to canonical UUID
+    $txs2 = $db->listTransactions(['month' => '2026-12']);
+    assertSameValue(1, count($txs2), 'Still exactly 1 row');
+    assertSameValue('Cafe sáng với bạn', $txs2[0]['reason'], 'Reason preserved');
+    assertSameValue('aaaa1111-bbbb-2222-cccc-333344445555', $txs2[0]['sepay_id'], 'sepay_id upgraded to UUID');
+
+    // 3. Dry-run & execute /sepay/dedupe returns 0 duplicates now
+    $dedupeDry = handleApiRequest('POST', '/sepay/dedupe', [], ['dry_run' => true], $config, $db, $sepayClient);
+    assertSameValue(0, $dedupeDry['data']['duplicates_found'], 'No duplicates left');
+});
+
 echo "\nSummary: {$passed} passed, {$failed} failed\n";
 exit($failed > 0 ? 1 : 0);

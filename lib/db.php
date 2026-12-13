@@ -429,6 +429,29 @@ final class FinanceDb
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ');
 
+        $findBySepayIdStmt = $this->pdo->prepare('SELECT id, sepay_id FROM transactions WHERE sepay_id = ? LIMIT 1');
+        $findByRefStmt = $this->pdo->prepare("
+            SELECT id, sepay_id FROM transactions
+            WHERE source = 'sepay'
+              AND bank_account_id = ?
+              AND transfer_type = ?
+              AND amount = ?
+              AND tx_day = ?
+              AND reference_number = ?
+            LIMIT 1
+        ");
+        $findByExactStmt = $this->pdo->prepare("
+            SELECT id, sepay_id FROM transactions
+            WHERE source = 'sepay'
+              AND bank_account_id = ?
+              AND transfer_type = ?
+              AND amount = ?
+              AND transaction_date = ?
+              AND transaction_content = ?
+            LIMIT 1
+        ");
+        $upgradeSepayIdStmt = $this->pdo->prepare("UPDATE transactions SET sepay_id = ?, updated_at = datetime('now') WHERE id = ?");
+
         $inserted = 0;
         $skipped = 0;
         $autoCategorized = 0;
@@ -437,9 +460,53 @@ final class FinanceDb
         $this->pdo->beginTransaction();
         try {
             foreach ($rows as $row) {
+                $sepayId = trim((string) ($row['sepay_id'] ?? ''));
+                $bankAccId = (string) ($row['bank_account_id'] ?? '');
                 $transferType = (string) ($row['transfer_type'] ?? 'out');
-                $defaultCategory = $transferType === 'in' ? 'Thu nhập' : 'Chưa phân loại';
+                $amount = (int) ($row['amount'] ?? 0);
+                $txDate = (string) ($row['transaction_date'] ?? '');
+                $txDay = (string) ($row['tx_day'] ?? '');
                 $content = (string) ($row['transaction_content'] ?? '');
+                $refNumber = trim((string) ($row['reference_number'] ?? ''));
+
+                // Cross-source dedupe: SePay Webhook sends numeric id while SePay API v2 sends UUID id.
+                // Check by sepay_id first, then by (bank_account_id, transfer_type, amount, tx_day, reference_number)
+                // or exact (bank_account_id, transfer_type, amount, transaction_date, transaction_content).
+                $existingDup = null;
+                if ($sepayId !== '') {
+                    $findBySepayIdStmt->execute([$sepayId]);
+                    $found = $findBySepayIdStmt->fetch();
+                    if ($found !== false) {
+                        $existingDup = $found;
+                    }
+                }
+                if ($existingDup === null && $refNumber !== '') {
+                    $findByRefStmt->execute([$bankAccId, $transferType, $amount, $txDay, $refNumber]);
+                    $found = $findByRefStmt->fetch();
+                    if ($found !== false) {
+                        $existingDup = $found;
+                    }
+                }
+                if ($existingDup === null && $txDate !== '') {
+                    $findByExactStmt->execute([$bankAccId, $transferType, $amount, $txDate, $content]);
+                    $found = $findByExactStmt->fetch();
+                    if ($found !== false) {
+                        $existingDup = $found;
+                    }
+                }
+
+                if ($existingDup !== null) {
+                    // If existing row came from Webhook (numeric sepay_id) and incoming row has canonical UUID from API v2,
+                    // upgrade sepay_id in-place so future syncs hit the UNIQUE index directly while keeping user annotations.
+                    $oldSepayId = (string) ($existingDup['sepay_id'] ?? '');
+                    if ($sepayId !== '' && $sepayId !== $oldSepayId && preg_match('/^\d+$/', $oldSepayId) === 1 && preg_match('/^\d+$/', $sepayId) !== 1) {
+                        $upgradeSepayIdStmt->execute([$sepayId, (int) $existingDup['id']]);
+                    }
+                    $skipped += 1;
+                    continue;
+                }
+
+                $defaultCategory = $transferType === 'in' ? 'Thu nhập' : 'Chưa phân loại';
                 $reason = (string) ($row['reason'] ?? '');
                 $category = (string) ($row['category'] ?? $defaultCategory);
                 $excludeFromStats = !empty($row['exclude_from_stats']) ? 1 : 0;
@@ -461,17 +528,17 @@ final class FinanceDb
 
                 $stmt->execute([
                     'sepay',
-                    (string) ($row['sepay_id'] ?? ''),
-                    (string) ($row['bank_account_id'] ?? ''),
+                    $sepayId,
+                    $bankAccId,
                     (string) ($row['bank_brand_name'] ?? ''),
                     (string) ($row['account_last4'] ?? ''),
                     $transferType,
-                    (int) ($row['amount'] ?? 0),
+                    $amount,
                     isset($row['accumulated']) ? (int) $row['accumulated'] : null,
-                    (string) ($row['transaction_date'] ?? ''),
-                    (string) ($row['tx_day'] ?? ''),
+                    $txDate,
+                    $txDay,
                     $content,
-                    (string) ($row['reference_number'] ?? ''),
+                    $refNumber,
                     (string) ($row['payment_code'] ?? ''),
                     $reason,
                     $category,
@@ -2679,6 +2746,116 @@ final class FinanceDb
             'total_out' => $out,
             'net' => $in - $out,
             'count_out' => (int) ($row['count_out'] ?? 0),
+        ];
+    }
+
+    /**
+     * Find and optionally remove duplicate SePay transactions created before cross-source dedupe
+     * (e.g. Webhook numeric ID vs API v2 UUID for the exact same bank transfer).
+     * Always keeps the best row (prefers annotated reason/note/tags, then canonical UUID sepay_id).
+     *
+     * @return array{duplicate_groups: int, duplicates_found: int, deleted: int, dry_run: bool}
+     */
+    public function deduplicateSepayTransactions(bool $dryRun = true): array
+    {
+        $rows = $this->pdo->query("
+            SELECT id, sepay_id, bank_account_id, transfer_type, amount, transaction_date, tx_day,
+                   reference_number, transaction_content, reason, note, tags
+            FROM transactions
+            WHERE source = 'sepay'
+            ORDER BY id ASC
+        ")->fetchAll();
+
+        $groups = [];
+        foreach ($rows as $r) {
+            $ref = trim((string) ($r['reference_number'] ?? ''));
+            if ($ref !== '') {
+                $key = 'ref|' . $r['bank_account_id'] . '|' . $r['transfer_type'] . '|' . $r['amount'] . '|' . $r['tx_day'] . '|' . $ref;
+            } else {
+                $key = 'exact|' . $r['bank_account_id'] . '|' . $r['transfer_type'] . '|' . $r['amount'] . '|' . $r['transaction_date'] . '|' . $r['transaction_content'];
+            }
+            $groups[$key][] = $r;
+        }
+
+        $dupGroups = 0;
+        $dupFound = 0;
+        $deleted = 0;
+
+        $toDeleteIds = [];
+        $upgrades = []; // [keepId => uuidSepayId]
+
+        foreach ($groups as $items) {
+            if (count($items) <= 1) {
+                continue;
+            }
+            $dupGroups++;
+            $dupFound += (count($items) - 1);
+
+            // Pick best row to keep: 1) has non-empty reason, 2) has note/tags, 3) UUID sepay_id, 4) smallest id
+            usort($items, static function (array $a, array $b): int {
+                $aHasReason = trim((string) ($a['reason'] ?? '')) !== '' ? 1 : 0;
+                $bHasReason = trim((string) ($b['reason'] ?? '')) !== '' ? 1 : 0;
+                if ($aHasReason !== $bHasReason) {
+                    return $bHasReason <=> $aHasReason;
+                }
+                $aHasMeta = (trim((string) ($a['note'] ?? '')) !== '' || trim((string) ($a['tags'] ?? '')) !== '') ? 1 : 0;
+                $bHasMeta = (trim((string) ($b['note'] ?? '')) !== '' || trim((string) ($b['tags'] ?? '')) !== '') ? 1 : 0;
+                if ($aHasMeta !== $bHasMeta) {
+                    return $bHasMeta <=> $aHasMeta;
+                }
+                $aIsUuid = preg_match('/^\d+$/', (string) ($a['sepay_id'] ?? '')) !== 1 ? 1 : 0;
+                $bIsUuid = preg_match('/^\d+$/', (string) ($b['sepay_id'] ?? '')) !== 1 ? 1 : 0;
+                if ($aIsUuid !== $bIsUuid) {
+                    return $bIsUuid <=> $aIsUuid;
+                }
+                return ((int) $a['id']) <=> ((int) $b['id']);
+            });
+
+            $keep = $items[0];
+            $keepId = (int) $keep['id'];
+            $keepSepayId = (string) ($keep['sepay_id'] ?? '');
+            $canonicalUuid = preg_match('/^\d+$/', $keepSepayId) !== 1 ? $keepSepayId : '';
+
+            for ($i = 1; $i < count($items); $i++) {
+                $dup = $items[$i];
+                $dupSepayId = (string) ($dup['sepay_id'] ?? '');
+                if ($canonicalUuid === '' && $dupSepayId !== '' && preg_match('/^\d+$/', $dupSepayId) !== 1) {
+                    $canonicalUuid = $dupSepayId;
+                }
+                $toDeleteIds[] = (int) $dup['id'];
+            }
+
+            if ($canonicalUuid !== '' && $canonicalUuid !== $keepSepayId) {
+                $upgrades[$keepId] = $canonicalUuid;
+            }
+        }
+
+        if (!$dryRun && count($toDeleteIds) > 0) {
+            $this->pdo->beginTransaction();
+            try {
+                $delStmt = $this->pdo->prepare("DELETE FROM transactions WHERE id = ? AND source = 'sepay'");
+                foreach ($toDeleteIds as $did) {
+                    $delStmt->execute([$did]);
+                    $deleted += $delStmt->rowCount();
+                }
+                $updStmt = $this->pdo->prepare("UPDATE transactions SET sepay_id = ?, updated_at = datetime('now') WHERE id = ?");
+                foreach ($upgrades as $keepId => $uuid) {
+                    $updStmt->execute([$uuid, $keepId]);
+                }
+                $this->pdo->commit();
+            } catch (Throwable $e) {
+                if ($this->pdo->inTransaction()) {
+                    $this->pdo->rollBack();
+                }
+                throw $e;
+            }
+        }
+
+        return [
+            'duplicate_groups' => $dupGroups,
+            'duplicates_found' => $dupFound,
+            'deleted' => $deleted,
+            'dry_run' => $dryRun,
         ];
     }
 

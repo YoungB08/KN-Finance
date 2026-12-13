@@ -109,6 +109,7 @@ const els = {
   cancelSyncBtn: document.getElementById('cancelSyncBtn'),
   runSyncBtn: document.getElementById('runSyncBtn'),
   refreshAccountsBtn: document.getElementById('refreshAccountsBtn'),
+  dedupeSepayBtn: document.getElementById('dedupeSepayBtn'),
   sepayConfigNotice: document.getElementById('sepayConfigNotice'),
   syncEnvBadge: document.getElementById('syncEnvBadge'),
   syncLastAt: document.getElementById('syncLastAt'),
@@ -1309,6 +1310,30 @@ function bindEvents() {
       els.syncFormError.classList.remove('hidden');
     } finally {
       els.refreshAccountsBtn.disabled = false;
+    }
+  });
+
+  els.dedupeSepayBtn?.addEventListener('click', async () => {
+    els.syncFormError.classList.add('hidden');
+    els.dedupeSepayBtn.disabled = true;
+    try {
+      const preview = await apiRequest('/sepay/dedupe', { method: 'POST', body: { dry_run: true } });
+      if (!preview.duplicates_found) {
+        showToast('Không phát hiện giao dịch SePay nào bị trùng lặp.');
+        return;
+      }
+      const ok = window.confirm(
+        `Phát hiện ${preview.duplicates_found} bản ghi giao dịch SePay bị lặp (${preview.duplicate_groups} nhóm).\nHệ thống sẽ giữ lại bản đã gắn lý do (nếu có) và xóa ${preview.duplicates_found} bản thừa. Bạn muốn dọn ngay không?`,
+      );
+      if (!ok) return;
+      const done = await apiRequest('/sepay/dedupe', { method: 'POST', body: { dry_run: false } });
+      showToast(`Đã dọn sạch ${done.deleted} giao dịch bị trùng lặp!`);
+      await loadMonthAndTransactions({ silent: true });
+    } catch (err) {
+      els.syncFormError.textContent = err.message;
+      els.syncFormError.classList.remove('hidden');
+    } finally {
+      els.dedupeSepayBtn.disabled = false;
     }
   });
 

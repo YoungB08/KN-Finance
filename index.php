@@ -564,6 +564,7 @@ header('Referrer-Policy: same-origin');
         <div class="dialog-footer">
           <div class="header-actions">
             <button type="button" id="refreshAccountsBtn" class="btn-ghost btn-sm">Tải lại danh sách TK</button>
+            <button type="button" id="dedupeSepayBtn" class="btn-ghost btn-sm" title="Quét và xóa các giao dịch SePay bị lặp (giữ lại bản đã gắn lý do)">Dọn GD trùng</button>
             <a href="notify-test.php" class="btn-ghost btn-sm btn-link-reset">Trang Test TB →</a>
           </div>
           <div class="dialog-footer-right">
