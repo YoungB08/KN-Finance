@@ -1491,5 +1491,177 @@ runTest('Phase 4: Cross-source dedupe prevents Webhook vs API v2 duplicates and 
     assertSameValue(0, $dedupeDry['data']['duplicates_found'], 'No duplicates left');
 });
 
+// Test 25: Recalculate ending balance (`accumulated`) for all past & current MBBank transactions from anchor
+runTest('Phase 4: Recalculate ending balance for all past and current MBBank transactions', function (): void {
+    $db = new FinanceDb(':memory:');
+    $config = makeTestConfig([
+        'default_bank_account_id' => 'mb-uuid',
+        'savings_bank_account_id' => 'tpb-uuid',
+        'sepay_webhook_api_key' => 'wh-key-25',
+    ]);
+    $sepayClient = new SepayClient('https://userapi.sepay.vn/v2', 'test-key', 0, 1);
+
+    $db->upsertBankAccounts([
+        [
+            'id' => 'mb-uuid',
+            'bank_short_name' => 'MBBank',
+            'account_last4' => '1108',
+            'accumulated' => 0,
+            'active' => 1,
+        ],
+        [
+            'id' => 'tpb-uuid',
+            'bank_short_name' => 'TPBank',
+            'account_last4' => '5275',
+            'accumulated' => 9000000,
+            'active' => 1,
+        ],
+    ]);
+
+    // Insert 4 MBBank SePay txs (2 before anchor, 2 after anchor) + 1 TPBank tx + 1 Manual cash tx
+    $db->insertSepayTransactions([
+        [
+            'sepay_id' => 'mb-past-1',
+            'bank_account_id' => 'mb-uuid',
+            'bank_brand_name' => 'MBBank',
+            'account_last4' => '1108',
+            'transfer_type' => 'in',
+            'amount' => 1000000,
+            'accumulated' => 0,
+            'transaction_date' => '2026-12-08 08:00:00',
+            'tx_day' => '2026-12-08',
+            'transaction_content' => 'LUONG',
+        ],
+        [
+            'sepay_id' => 'mb-past-2',
+            'bank_account_id' => 'mb-uuid',
+            'bank_brand_name' => 'MBBank',
+            'account_last4' => '1108',
+            'transfer_type' => 'out',
+            'amount' => 200000,
+            'accumulated' => 0,
+            'transaction_date' => '2026-12-09 09:00:00',
+            'tx_day' => '2026-12-09',
+            'transaction_content' => 'AN TOI',
+        ],
+        [
+            'sepay_id' => 'mb-fwd-1',
+            'bank_account_id' => 'mb-uuid',
+            'bank_brand_name' => 'MBBank',
+            'account_last4' => '1108',
+            'transfer_type' => 'out',
+            'amount' => 300000,
+            'accumulated' => 0,
+            'transaction_date' => '2026-12-11 11:00:00',
+            'tx_day' => '2026-12-11',
+            'transaction_content' => 'MUA SAM',
+        ],
+        [
+            'sepay_id' => 'mb-fwd-2',
+            'bank_account_id' => 'mb-uuid',
+            'bank_brand_name' => 'MBBank',
+            'account_last4' => '1108',
+            'transfer_type' => 'in',
+            'amount' => 500000,
+            'accumulated' => 0,
+            'transaction_date' => '2026-12-12 12:00:00',
+            'tx_day' => '2026-12-12',
+            'transaction_content' => 'HOAN TIEN',
+        ],
+        [
+            'sepay_id' => 'tpb-1',
+            'bank_account_id' => 'tpb-uuid',
+            'bank_brand_name' => 'TPBank',
+            'account_last4' => '5275',
+            'transfer_type' => 'in',
+            'amount' => 1000000,
+            'accumulated' => 9000000,
+            'transaction_date' => '2026-12-10 09:00:00',
+            'tx_day' => '2026-12-10',
+            'transaction_content' => 'NAP QUY',
+        ],
+    ]);
+
+    $manualTx = $db->createManualTransaction([
+        'transfer_type' => 'out',
+        'amount' => 50000,
+        'transaction_date' => '2026-12-10 12:00:00',
+        'reason' => 'Trà đá tiền mặt',
+        'category' => 'Ăn uống',
+    ]);
+
+    // Before anchor is saved, POST /networth/recalculate-balances returns 400
+    $noAnchor = handleApiRequest('POST', '/networth/recalculate-balances', [], [], $config, $db, $sepayClient);
+    assertSameValue(400, $noAnchor['status'], 'Recalculate requires anchor first');
+
+    // Save anchor: 5,000,000 at 2026-12-10 10:00:00
+    // Expected ending balances:
+    // - mb-past-2 (out 200k @ 12-09): 5,000,000
+    // - mb-past-1 (in 1M @ 12-08):    5,200,000 (because 5,200,000 - 200,000 = 5,000,000)
+    // - mb-fwd-1  (out 300k @ 12-11): 4,700,000
+    // - mb-fwd-2  (in 500k @ 12-12):  5,200,000
+    $saved = handleApiRequest('POST', '/networth/balances', [], [
+        'mb_balance' => 5000000,
+        'mb_anchor_at' => '2026-12-10 10:00:00',
+        'cash_balance' => 200000,
+    ], $config, $db, $sepayClient);
+    assertSameValue(200, $saved['status'], 'Anchor saved');
+    assertSameValue(4, $saved['data']['mb_recalculated_tx_count'], '4 MBBank txs recalculated');
+    assertSameValue(4, $saved['data']['mb_recalculated_updated'], '4 MBBank txs updated');
+    assertSameValue(5200000, $saved['data']['mb_balance'], 'Live MBBank balance = 5.2M');
+
+    $bySepayId = [];
+    foreach ($db->listTransactions(['month' => '2026-12']) as $t) {
+        if ($t['sepay_id'] !== null) {
+            $bySepayId[$t['sepay_id']] = $t;
+        }
+    }
+    assertSameValue(5200000, $bySepayId['mb-past-1']['accumulated'], 'mb-past-1 ending balance = 5,200,000');
+    assertSameValue(5000000, $bySepayId['mb-past-2']['accumulated'], 'mb-past-2 ending balance = 5,000,000');
+    assertSameValue(4700000, $bySepayId['mb-fwd-1']['accumulated'], 'mb-fwd-1 ending balance = 4,700,000');
+    assertSameValue(5200000, $bySepayId['mb-fwd-2']['accumulated'], 'mb-fwd-2 ending balance = 5,200,000');
+    assertSameValue(9000000, $bySepayId['tpb-1']['accumulated'], 'TPBank accumulated must stay untouched');
+
+    $manualAfter = $db->getTransactionById((int) $manualTx['id']);
+    assertSameValue(null, $manualAfter['accumulated'], 'Manual cash tx accumulated must stay null');
+
+    $mbAccs = $db->listBankAccounts('mb-uuid');
+    assertSameValue(5200000, $mbAccs[0]['accumulated'], 'MBBank bank_accounts.accumulated updated to live balance');
+
+    // New webhook tx arrives -> automatically gets ending balance 5,200,000 - 150,000 = 5,050,000
+    $wh = handleApiRequest(
+        'POST',
+        '/sepay/webhook',
+        [],
+        [
+            'id' => '99990001',
+            'gateway' => 'MBBank',
+            'accountNumber' => '0901231108',
+            'transferType' => 'out',
+            'transferAmount' => 150000,
+            'accumulated' => 0,
+            'transactionDate' => '2026-12-13 15:00:00',
+            'content' => 'CAFE CHIEU',
+            'referenceCode' => 'FT99990001',
+        ],
+        $config,
+        $db,
+        $sepayClient,
+        null,
+        null,
+        null,
+        ['authorization' => 'Apikey wh-key-25']
+    );
+    assertSameValue(200, $wh['status'], 'Webhook accepted');
+    $txsAfterWh = $db->listTransactions(['day' => '2026-12-13']);
+    assertSameValue(5050000, $txsAfterWh[0]['accumulated'], 'Webhook tx auto-computed ending balance = 5,050,000');
+
+    // Dedicated POST /networth/recalculate-balances is idempotent (0 updated when already up-to-date)
+    $recalcRes = handleApiRequest('POST', '/networth/recalculate-balances', [], [], $config, $db, $sepayClient);
+    assertSameValue(200, $recalcRes['status'], 'Recalculate endpoint succeeds');
+    assertSameValue(5, $recalcRes['data']['mb_recalculated_tx_count'], '5 total MBBank txs');
+    assertSameValue(0, $recalcRes['data']['mb_recalculated_updated'], '0 rows needed update on idempotent rerun');
+});
+
 echo "\nSummary: {$passed} passed, {$failed} failed\n";
 exit($failed > 0 ? 1 : 0);

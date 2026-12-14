@@ -2603,6 +2603,137 @@ final class FinanceDb
     }
 
     /**
+     * Backfill and recalculate ending balance (`accumulated`) for all MBBank SePay transactions
+     * from the earliest past transaction up to the latest current transaction using the saved
+     * manual anchor (`manual_mb_balance` at `manual_mb_anchor_at`).
+     *
+     * Transactions with `transaction_date <= anchor_at` are walked backward from `anchor_balance`;
+     * transactions with `transaction_date > anchor_at` are walked forward from `anchor_balance`.
+     * Never touches manual (cash) transactions or excluded bank accounts (e.g. TPBank savings).
+     *
+     * @return array{updated: int, total_txs: int, anchor_balance: int, anchor_at: string|null, live_balance: int}
+     */
+    public function recalculateMbRunningBalances(string $mbBankAccountId = '', string $excludeBankAccountId = ''): array
+    {
+        $mbRow = $this->getSyncState('manual_mb_balance');
+        $anchorRow = $this->getSyncState('manual_mb_anchor_at');
+        $anchorBalance = $mbRow !== null ? max(0, (int) $mbRow['value']) : 0;
+        $anchorAt = $anchorRow !== null && trim($anchorRow['value']) !== '' ? trim($anchorRow['value']) : null;
+
+        if ($anchorAt === null) {
+            return [
+                'updated' => 0,
+                'total_txs' => 0,
+                'anchor_balance' => $anchorBalance,
+                'anchor_at' => null,
+                'live_balance' => $anchorBalance,
+            ];
+        }
+
+        $sql = "
+            SELECT id, transfer_type, amount, transaction_date, accumulated
+            FROM transactions
+            WHERE source = 'sepay'
+        ";
+        $params = [];
+        if ($mbBankAccountId !== '') {
+            $sql .= ' AND bank_account_id = ?';
+            $params[] = $mbBankAccountId;
+        } elseif ($excludeBankAccountId !== '') {
+            $sql .= ' AND bank_account_id != ?';
+            $params[] = $excludeBankAccountId;
+        }
+        $sql .= ' ORDER BY transaction_date ASC, id ASC';
+
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll();
+
+        $beforeOrAt = [];
+        $after = [];
+        foreach ($rows as $row) {
+            if ((string) $row['transaction_date'] <= $anchorAt) {
+                $beforeOrAt[] = $row;
+            } else {
+                $after[] = $row;
+            }
+        }
+
+        /** @var array<int, int> $computed */
+        $computed = [];
+
+        // Walk backward from anchor_balance for transactions at or before anchor_at
+        $runningBack = $anchorBalance;
+        for ($i = count($beforeOrAt) - 1; $i >= 0; $i--) {
+            $tx = $beforeOrAt[$i];
+            $txId = (int) $tx['id'];
+            $computed[$txId] = $runningBack;
+            $amt = (int) $tx['amount'];
+            if ((string) $tx['transfer_type'] === 'in') {
+                $runningBack -= $amt;
+            } else {
+                $runningBack += $amt;
+            }
+        }
+
+        // Walk forward from anchor_balance for transactions after anchor_at
+        $runningFwd = $anchorBalance;
+        foreach ($after as $tx) {
+            $amt = (int) $tx['amount'];
+            if ((string) $tx['transfer_type'] === 'in') {
+                $runningFwd += $amt;
+            } else {
+                $runningFwd -= $amt;
+            }
+            $computed[(int) $tx['id']] = $runningFwd;
+        }
+
+        $liveBalance = max(0, $runningFwd);
+        $updated = 0;
+
+        $this->pdo->beginTransaction();
+        try {
+            $updStmt = $this->pdo->prepare('UPDATE transactions SET accumulated = ? WHERE id = ?');
+            foreach ($rows as $row) {
+                $txId = (int) $row['id'];
+                if (!array_key_exists($txId, $computed)) {
+                    continue;
+                }
+                $newVal = $computed[$txId];
+                $oldVal = $row['accumulated'] === null ? null : (int) $row['accumulated'];
+                if ($oldVal !== $newVal) {
+                    $updStmt->execute([$newVal, $txId]);
+                    $updated += 1;
+                }
+            }
+
+            if ($mbBankAccountId !== '') {
+                $accStmt = $this->pdo->prepare("
+                    UPDATE bank_accounts
+                    SET accumulated = ?, updated_at = datetime('now')
+                    WHERE id = ?
+                ");
+                $accStmt->execute([$liveBalance, $mbBankAccountId]);
+            }
+
+            $this->pdo->commit();
+        } catch (Throwable $e) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
+
+        return [
+            'updated' => $updated,
+            'total_txs' => count($rows),
+            'anchor_balance' => $anchorBalance,
+            'anchor_at' => $anchorAt,
+            'live_balance' => $liveBalance,
+        ];
+    }
+
+    /**
      * @return array<string, mixed>
      */
     public function getNetWorthOverview(string $savingsBankAccountId = '', string $mbBankAccountId = ''): array

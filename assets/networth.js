@@ -264,7 +264,12 @@ function bindEvents() {
         },
       });
       render();
-      showToast('Đã cập nhật số dư MBBank & Tiền mặt!');
+      const totalTx = Number(state.data?.mb_recalculated_tx_count || 0);
+      showToast(
+        totalTx > 0
+          ? `Đã lưu mốc & cập nhật số dư cuối cho ${totalTx} giao dịch MBBank!`
+          : 'Đã cập nhật số dư MBBank & Tiền mặt!',
+      );
     } catch (err) {
       showToast(err.message, 'error');
     } finally {

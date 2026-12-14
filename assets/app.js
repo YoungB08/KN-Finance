@@ -599,8 +599,9 @@ function renderTransactions() {
     amountCol.appendChild(amountEl);
 
     if (tx.accumulated !== null && tx.accumulated !== undefined) {
+      const accPrefix = Number(tx.accumulated) < 0 ? '-' : '';
       amountCol.appendChild(
-        createEl('span', 'tx-balance font-metric', `SD: ${formatVnd(tx.accumulated)}`),
+        createEl('span', 'tx-balance font-metric', `SD: ${accPrefix}${formatVnd(tx.accumulated)}`),
       );
     }
 

@@ -435,6 +435,8 @@ function handleApiRequest(
             ]);
 
             $insertRes = $db->insertSepayTransactions($result['transactions']);
+            $savingsBankId = trim((string) ($config['savings_bank_account_id'] ?? ''));
+            $db->recalculateMbRunningBalances($lockedBankId, $savingsBankId);
             $latestTxDay = null;
             foreach ($result['transactions'] as $txRow) {
                 $dayVal = (string) ($txRow['tx_day'] ?? '');
@@ -1405,6 +1407,8 @@ function handleApiRequest(
             $insertRes = $db->insertSepayTransactions([$row]);
             if ($isTpbankSavings && $accumulated !== null && $accumulated > 0) {
                 $db->updateBankAccountAccumulated($savingsBankId, $accumulated, $txDate);
+            } elseif (!$isTpbankSavings && $insertRes['inserted'] > 0) {
+                $db->recalculateMbRunningBalances($lockedBankId, $savingsBankId);
             }
             $db->setSyncState('last_sync_at', $formatNow());
 
@@ -1490,7 +1494,27 @@ function handleApiRequest(
 
             $db->saveManualBalances($mbVal, $cashVal, $anchorAt);
             $savingsBankId = trim((string) ($config['savings_bank_account_id'] ?? ''));
-            return ['status' => 200, 'data' => $db->getNetWorthOverview($savingsBankId, $lockedBankId)];
+            $recalc = $db->recalculateMbRunningBalances($lockedBankId, $savingsBankId);
+            $overview = $db->getNetWorthOverview($savingsBankId, $lockedBankId);
+            $overview['mb_recalculated_tx_count'] = $recalc['total_txs'];
+            $overview['mb_recalculated_updated'] = $recalc['updated'];
+            return ['status' => 200, 'data' => $overview];
+        }
+
+        // POST /networth/recalculate-balances — Recalculate ending balance (`accumulated`) for all past & current MBBank SePay transactions from saved anchor
+        if ($method === 'POST' && $route === '/networth/recalculate-balances') {
+            $savingsBankId = trim((string) ($config['savings_bank_account_id'] ?? ''));
+            $recalc = $db->recalculateMbRunningBalances($lockedBankId, $savingsBankId);
+            if ($recalc['anchor_at'] === null) {
+                return [
+                    'status' => 400,
+                    'data' => ['error' => 'Chưa có mốc số dư MBBank. Vui lòng nhập mốc số dư MBBank và lưu trước.'],
+                ];
+            }
+            $overview = $db->getNetWorthOverview($savingsBankId, $lockedBankId);
+            $overview['mb_recalculated_tx_count'] = $recalc['total_txs'];
+            $overview['mb_recalculated_updated'] = $recalc['updated'];
+            return ['status' => 200, 'data' => $overview];
         }
 
         // POST /networth/snapshot — Record a monthly net worth snapshot

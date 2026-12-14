@@ -49,6 +49,10 @@ function runSyncAndRemind(
         $insertRes = $db->insertSepayTransactions($result['transactions']);
         $inserted = $insertRes['inserted'];
         $insertedRows = $insertRes['inserted_rows'];
+        if ($inserted > 0) {
+            $savingsBankId = trim((string) ($config['savings_bank_account_id'] ?? ''));
+            $db->recalculateMbRunningBalances($lockedBankId, $savingsBankId);
+        }
         $db->setSyncState('last_sync_at', date('Y-m-d H:i:s', $nowTs));
     }
 
